@@ -29,7 +29,8 @@ pub fn compile_with(
     schema: Option<&Schema>,
     options: Options,
 ) -> Result<String, Vec<Diagnostic>> {
-    let query = parser::parse(src).map_err(|e| vec![e])?;
+    let mut query = parser::parse(src).map_err(|e| vec![e])?;
+    carry_before_tail(&mut query.parts);
     let checked = check::check(&query, schema, options)?;
     Ok(emit::emit(&query, &checked))
 }
@@ -59,4 +60,49 @@ pub fn format(src: &str) -> Result<String, Vec<Diagnostic>> {
     parser::parse(src)
         .map(|q| print::print(&q))
         .map_err(|e| vec![e])
+}
+
+/// `sort`, `skip` and `limit` written straight after the matching clauses
+/// (`find p ... sort p.born limit 1 return p.name`) apply to the rows so
+/// far. Cypher only allows them after a projection, so a `keep *` is put
+/// in front; the query then compiles like any other.
+fn carry_before_tail(parts: &mut [ast::Part]) {
+    use ast::{Clause, Projection};
+    fn fix(clauses: &mut Vec<Clause>) {
+        let mut out: Vec<Clause> = Vec::with_capacity(clauses.len());
+        for mut clause in clauses.drain(..) {
+            match &mut clause {
+                Clause::Sub(sub) => carry_before_tail(&mut sub.parts),
+                Clause::Foreach(each) => fix(&mut each.body),
+                _ => {}
+            }
+            let is_tail = matches!(
+                clause,
+                Clause::Sort { .. } | Clause::Skip { .. } | Clause::Limit { .. }
+            );
+            let after_projection = matches!(
+                out.last(),
+                Some(
+                    Clause::Keep(_)
+                        | Clause::Return(_)
+                        | Clause::Sort { .. }
+                        | Clause::Skip { .. }
+                        | Clause::Limit { .. }
+                )
+            );
+            if is_tail && !after_projection && !out.is_empty() {
+                out.push(Clause::Keep(Projection {
+                    distinct: false,
+                    star: true,
+                    items: Vec::new(),
+                    span: clause.span(),
+                }));
+            }
+            out.push(clause);
+        }
+        *clauses = out;
+    }
+    for part in parts {
+        fix(&mut part.clauses);
+    }
 }

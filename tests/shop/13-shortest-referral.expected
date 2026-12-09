@@ -1,0 +1,2 @@
+length(p), names
+4, ["Dev", "Ana", "Ben", "Chloe", "Eli"]

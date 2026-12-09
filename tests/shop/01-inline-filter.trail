@@ -1,0 +1,5 @@
+find c: Customer {city: "Berlin"}
+hop c PLACED o
+hop o CONTAINS as line p
+return c.name, p.name, line.quantity
+sort c.name, p.name

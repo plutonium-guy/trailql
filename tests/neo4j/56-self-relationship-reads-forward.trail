@@ -1,0 +1,4 @@
+find a: Person {name: "Kevin Bacon"}
+hop a FOLLOWS b
+hop c FOLLOWS a
+return b.name, c.name

@@ -1,0 +1,6 @@
+c.name, p.name, line.quantity
+"Ben", "Laptop", 1
+"Ben", "Mouse", 1
+"Ben", "Speaker", 1
+"Dev", "Blender", 1
+"Dev", "Headphones", 1

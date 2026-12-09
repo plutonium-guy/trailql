@@ -1,0 +1,5 @@
+find p: Person
+hop p ACTED_IN m as r
+sort p.born, m.released
+limit 2
+return p.name, m.title, r.roles

@@ -108,7 +108,7 @@ fn clauses(list: &[Clause], checked: &Checked) -> Vec<String> {
                 };
                 lines.push(format!(
                     "{kw} {}",
-                    node(Some(&f.var), &f.labels, &[], checked)
+                    node(Some(&f.var), &f.labels, &f.props, checked)
                 ));
             }
             Clause::Hop(h) => lines.push(hop(h, checked)),
@@ -375,8 +375,8 @@ fn hop(h: &Hop, checked: &Checked) -> String {
 
     let pattern = format!(
         "{}{left}[{rel}]{right}{}",
-        node(Some(&h.from), &h.from_labels, &[], checked),
-        node(h.to.as_ref(), &h.to_labels, &[], checked),
+        node(Some(&h.from), &h.from_labels, &h.from_props, checked),
+        node(h.to.as_ref(), &h.to_labels, &h.to_props, checked),
     );
     let pattern = match h.shortest {
         Shortest::No => pattern,

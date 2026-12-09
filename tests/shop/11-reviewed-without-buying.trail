@@ -1,0 +1,6 @@
+find c: Customer
+hop c WROTE r
+hop r ABOUT p
+where not exists(hop c PLACED o {status: "delivered"} hop o CONTAINS p)
+return c.name, p.name
+sort c.name, p.name

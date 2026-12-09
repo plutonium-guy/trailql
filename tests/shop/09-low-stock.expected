@@ -1,0 +1,4 @@
+w.city, p.name, st.units
+"Berlin", "Blender", 5
+"Berlin", "Laptop", 3
+"Lisbon", "Kettle", 0

@@ -1,0 +1,4 @@
+find c: Customer
+optional hop c in REFERRED r
+return c.name, r.name
+sort c.name

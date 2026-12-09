@@ -862,8 +862,32 @@ impl Checker<'_> {
             _ => return,
         };
         if !known.contains(prop.name.as_str()) {
-            let hint = suggest(&prop.name, known.iter().copied())
-                .unwrap_or_else(|| format!("`{owner}` has no properties in the schema"));
+            // A property of the relationship, asked of the node it leads to,
+            // is the usual reason for this on a node.
+            let on_edge = matches!(kind, Kind::Node(_))
+                .then(|| {
+                    schema
+                        .edges
+                        .iter()
+                        .find(|e| e.props.contains_key(&prop.name))
+                })
+                .flatten();
+            let hint = match on_edge {
+                Some(edge) => format!(
+                    "`{0}` belongs to the `{1}` relationship; name it (`hop a {1} as r b`) and use `r.{0}`",
+                    prop.name, edge.ty
+                ),
+                None => suggest(&prop.name, known.iter().copied()).unwrap_or_else(|| {
+                    format!(
+                        "`{owner}` has: {}",
+                        if known.is_empty() {
+                            "no properties in the schema".to_string()
+                        } else {
+                            known.iter().copied().collect::<Vec<_>>().join(", ")
+                        }
+                    )
+                }),
+            };
             self.errs.push(
                 Diagnostic::new(
                     "E205",
@@ -896,12 +920,42 @@ impl Checker<'_> {
         if let Some(kind) = self.scope.get(&var.name) {
             return Some(kind.clone());
         }
-        let hint = suggest(&var.name, self.scope.keys().map(String::as_str))
+        let hint = self
+            .bare_property(&var.name, &self.scope)
+            .or_else(|| suggest(&var.name, self.scope.keys().map(String::as_str)))
             .unwrap_or_else(|| format!("bind it first with `find {}: Label`", var.name));
         self.errs.push(
             Diagnostic::new("E201", var.span, format!("`{}` is not defined", var.name)).hint(hint),
         );
         None
+    }
+
+    /// A hint for a property name written on its own, as in `sum(units)`.
+    fn bare_property(&self, name: &str, scope: &Scope) -> Option<String> {
+        let schema = self.schema?;
+        let mut owners: Vec<&String> = scope
+            .iter()
+            .filter(|(_, kind)| match kind {
+                Kind::Node(labels) => labels
+                    .iter()
+                    .any(|l| schema.nodes.get(l).is_some_and(|p| p.contains_key(name))),
+                Kind::Rel(types) => schema
+                    .edges
+                    .iter()
+                    .any(|e| types.contains(&e.ty) && e.props.contains_key(name)),
+                Kind::Value => false,
+            })
+            .map(|(var, _)| var)
+            .collect();
+        owners.sort();
+        if let Some(owner) = owners.first() {
+            return Some(format!("`{name}` is a property; write `{owner}.{name}`"));
+        }
+        let edge = schema.edges.iter().find(|e| e.props.contains_key(name))?;
+        Some(format!(
+            "`{name}` is a property of the `{0}` relationship; name it (`hop a {0} as r b`) and use `r.{name}`",
+            edge.ty
+        ))
     }
 
     /// The labels of a variable that must be a node; `None` if it is not one.
@@ -921,7 +975,10 @@ impl Checker<'_> {
 
     fn find(&mut self, f: &Find) {
         let (labels, _) = self.known_labels(&f.labels);
-        self.bind(&f.var, Kind::Node(labels));
+        let kind = Kind::Node(labels);
+        // The filter may not refer to the node it is filtering.
+        self.props(&kind, &f.props);
+        self.bind(&f.var, kind);
     }
 
     fn hop(&mut self, h: &Hop) {
@@ -932,9 +989,35 @@ impl Checker<'_> {
         let target_bound =
             h.to.as_ref()
                 .is_some_and(|to| matches!(self.scope.get(&to.name), Some(Kind::Node(_))));
-        let new_from = !self.scope.contains_key(&h.from.name) && target_bound;
+        // With neither end bound, a labelled start opens a new pattern:
+        // `hop p: Person ACTED_IN m`. An unlabelled unknown name is far
+        // more likely a typo, so that stays an error.
+        let declared = !h.from_labels.is_empty() || !h.from_props.is_empty();
+        let unknown = !self.scope.contains_key(&h.from.name);
+        let new_from = unknown && (target_bound || declared);
+        if unknown && !new_from {
+            let hint = suggest(&h.from.name, self.scope.keys().map(String::as_str)).map_or_else(
+                || {
+                    format!(
+                        "give it a label to start here (`hop {}: Label ...`), or bind it first with `find`",
+                        h.from.name
+                    )
+                },
+                |near| format!("{near}; or give it a label to start a new pattern here"),
+            );
+            self.errs.push(
+                Diagnostic::new(
+                    "E201",
+                    h.from.span,
+                    format!("`{}` is not defined", h.from.name),
+                )
+                .hint(hint),
+            );
+        }
         let from = if new_from {
             Some(written_from.clone())
+        } else if unknown {
+            None
         } else {
             self.node_labels(&h.from, "nothing can hop from it")
         };
@@ -1022,7 +1105,17 @@ impl Checker<'_> {
             if to_labels.is_empty() {
                 to_labels = self.infer_target(h, dir, &from);
             }
-            self.scope.insert(to.name.clone(), Kind::Node(to_labels));
+            self.scope
+                .insert(to.name.clone(), Kind::Node(to_labels.clone()));
+        }
+
+        self.props(&Kind::Node(from.clone()), &h.from_props);
+        if !h.to_props.is_empty() {
+            let kind =
+                h.to.as_ref()
+                    .and_then(|to| self.scope.get(&to.name).cloned())
+                    .unwrap_or_else(|| Kind::Node(to_labels.clone()));
+            self.props(&kind, &h.to_props);
         }
 
         if let Some(rel) = &h.rel_var {
@@ -1045,24 +1138,12 @@ impl Checker<'_> {
     fn direction(&mut self, h: &Hop, sound: bool, from: &[String], to: &[String]) -> Dir {
         let rel = h.types.iter().map(|t| t.name.as_str()).collect::<Vec<_>>();
         let rel_text = rel.join("|");
-        let target = h.to.as_ref().map_or("_", |t| t.name.as_str());
         let span = h.types[0].span.to(h.types[h.types.len() - 1].span);
 
+        // Without a schema there is nothing to infer from: the hop means
+        // what it says, read left to right.
         let Some(schema) = self.schema else {
-            return h.dir.unwrap_or_else(|| {
-                self.errs.push(
-                    Diagnostic::new(
-                        "E206",
-                        span,
-                        format!("direction of `{rel_text}` is not given"),
-                    )
-                    .hint(format!(
-                        "without a schema Trail cannot infer it; write `hop {} out {rel_text} {target}` (or `in`, or `any`)",
-                        h.from.name
-                    )),
-                );
-                Dir::Out
-            });
+            return h.dir.unwrap_or(Dir::Out);
         };
         if !sound {
             return h.dir.unwrap_or(Dir::Out);
@@ -1090,23 +1171,11 @@ impl Checker<'_> {
         };
 
         match (h.dir, out, inn) {
-            (None, true, false) | (Some(Dir::Out), true, _) => Dir::Out,
+            // When both ways fit (`FOLLOWS: Person -> Person`) the hop
+            // means what it says, read left to right.
+            (None, true, _) | (Some(Dir::Out), true, _) => Dir::Out,
             (None, false, true) | (Some(Dir::In), _, true) => Dir::In,
             (Some(Dir::Any), true, _) | (Some(Dir::Any), _, true) => Dir::Any,
-            (None, true, true) => {
-                self.errs.push(
-                    Diagnostic::new(
-                        "E207",
-                        span,
-                        format!("`{rel_text}` can go either way between {ends}"),
-                    )
-                    .hint(format!(
-                        "say which: `hop {} out {rel_text} {target}`, `in`, or `any`",
-                        h.from.name
-                    )),
-                );
-                Dir::Out
-            }
             (Some(Dir::Out), false, true) => {
                 self.errs.push(wrong_way("out", "in"));
                 Dir::Out
@@ -1268,12 +1337,26 @@ impl Checker<'_> {
                 (None, None) if is_keep || self.strict_return => {
                     self.errs.push(
                         Diagnostic::new("E213", item.expr.span, "this value needs a name")
-                            .hint("add `as some_name` after it"),
+                            .hint(match &item.expr.kind {
+                                ExprKind::Prop(_, prop) => format!(
+                                    "add `as {0}` after it, and use `{0}` from here on; after `keep`, only the kept names exist",
+                                    prop.name
+                                ),
+                                _ => "add `as some_name` after it".to_string(),
+                            }),
                     );
                     continue;
                 }
-                // An unnamed return column is fine, it just cannot be
-                // referred to later.
+                // Cypher names an unnamed map projection after its variable,
+                // so `return p {.name}, p` is two columns called `p`.
+                (None, None) if matches!(item.expr.kind, ExprKind::MapProjection { .. }) => {
+                    match &item.expr.kind {
+                        ExprKind::MapProjection { var, .. } => var.name.clone(),
+                        _ => continue,
+                    }
+                }
+                // Any other unnamed return column is fine, it just cannot
+                // be referred to later.
                 (None, None) => continue,
             };
             let kind = carried
@@ -1313,7 +1396,10 @@ impl Checker<'_> {
                 if !scope.contains_key(name) {
                     self.errs.push(
                         Diagnostic::new("E201", expr.span, format!("`{name}` is not defined"))
-                            .maybe_hint(suggest(name, scope.keys().map(String::as_str))),
+                            .maybe_hint(
+                                self.bare_property(name, scope)
+                                    .or_else(|| suggest(name, scope.keys().map(String::as_str))),
+                            ),
                     );
                 }
             }

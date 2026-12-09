@@ -1,0 +1,5 @@
+find w: Warehouse
+hop w STOCKS as st p
+where st.units < 6
+return w.city, p.name, st.units
+sort w.city, p.name

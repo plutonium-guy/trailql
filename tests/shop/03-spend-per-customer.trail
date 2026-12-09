@@ -1,0 +1,6 @@
+hop c: Customer PLACED o: Order
+where o.status != "cancelled"
+hop o CONTAINS as line p
+keep c, sum(line.quantity * p.price) as spent
+return c.name, spent
+order by spent desc

@@ -26,10 +26,10 @@ const EXAMPLES = [
     name: "Trail: who directed films an actor played in",
     side: "trail",
     schema: MOVIES,
-    text: `find actor: Person
+    text: `find actor: Person {name: $name}
 hop actor ACTED_IN film
 hop film DIRECTED director
-where actor.name = $name and film.released >= 1990
+where film.released >= 1990
 return director.name as director, count(film) as films
 sort films desc
 limit 10`,

@@ -55,7 +55,7 @@ accepts `WHERE` after `MATCH` or `WITH`; where it would not, Trail emits a
 | `hop a any REL b` | Either way. |
 | `hop a REL\|OTHER b` | Any of several relationship types. |
 | `hop d: Person DIRECTED m` | Where only `m` is bound: `d` is the new node. One end of a hop must already be bound; the other may be new. The relationship still reads from the first name to the second. |
-| `hop a REL as r b` | Name the relationship so `r.prop` can be used. |
+| `hop a REL as r b` | Name the relationship so `r.prop` can be used. `hop a REL b as r` is accepted too. |
 | `hop a REL*1..3 b` | Between 1 and 3 steps. |
 | `hop a REL*2 b` | Exactly 2 steps. |
 | `hop a REL*2.. b`, `*..3`, `*` | At least 2; at most 3; any number. |
@@ -75,13 +75,36 @@ between the two nodes.
 With a schema loaded and no direction word, Trail looks at the labels on
 both ends and the declared shape of the relationship type:
 
-- It fits one way only: that direction is used.
-- It fits both ways (for example `FOLLOWS: Person -> Person`): error `E207`,
-  say `out`, `in` or `any`.
+- It fits one way only: that direction is used. `hop m DIRECTED d` from a
+  movie becomes `(m)<-[:DIRECTED]-(d)`.
+- It fits both ways (for example `FOLLOWS: Person -> Person`): the hop means
+  what it says, read left to right. `hop a FOLLOWS b` is `a` follows `b`;
+  write `in` or `any` for the others.
 - It fits neither way: error `E209`, with the shapes the schema does have.
 
 If you write a direction word and the schema says the opposite, that is
-error `E208`. Without a schema every hop needs a direction word (`E206`).
+error `E208`. Without a schema nothing can be inferred, so every hop reads
+left to right unless it has a direction word.
+
+### Starting points and inline filters
+
+```
+find p: Person {name: $name}             equality filter on the node
+hop p ACTED_IN m: Movie {released: 1999} the same on a hop's target or start
+hop d: Person DIRECTED m                 `m` is bound, `d` is new
+hop p: Person ACTED_IN m                 neither is bound: a labelled (or
+                                         filtered) start opens a new pattern
+```
+
+One end of a hop is normally bound already. A hop whose start is unknown
+and has no label or filter is error `E201`: that is nearly always a
+misspelt name, and accepting it would silently match a second, unconnected
+pattern. `order by` is accepted as another spelling of `sort`.
+
+`sort`, `skip` and `limit` normally follow `return` or `keep`. Written
+before `return`, straight after the matching clauses, they apply to the rows
+so far (`find p: Person sort p.born limit 1 return p.name`); the compiler
+puts the `WITH *` in.
 
 When the target has no written label and the schema allows only one, Trail
 remembers that label, so properties on the target are still checked.
@@ -407,8 +430,6 @@ in source order.
 | `E203` | Label is not in the schema. |
 | `E204` | Relationship type is not in the schema. |
 | `E205` | Property is not in the schema for that label or relationship type. |
-| `E206` | Hop has no direction and there is no schema to infer it from. |
-| `E207` | Hop direction is ambiguous: the relationship fits both ways. |
 | `E208` | Hop or link direction contradicts the schema. |
 | `E209` | The schema has no such relationship between those labels. |
 | `E210` | A clause is in the wrong place. |
@@ -429,4 +450,6 @@ in source order.
 | `E301` | Cypher input has no exact Trail form. |
 | `E302` | Internal: a converted query was not valid Trail. Please report it. |
 
-`E203` to `E205` and `E207` to `E209` need a schema.
+`E203` to `E205`, `E208` and `E209` need a schema. `E206` and `E207` are
+retired: a hop without a stated or inferable direction now reads left to
+right.

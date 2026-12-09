@@ -6,8 +6,25 @@ fn schema() -> Schema {
     Schema::from_json(SCHEMA).expect("example schema is valid")
 }
 
+/// With TRAIL_DUMP_CYPHER set to a file path, every query these tests
+/// compile is appended to it, so `scripts/explain-sweep.sh` can ask a real
+/// database to plan each one.
+fn dump(cypher: String) -> String {
+    use std::io::Write;
+    if let Ok(path) = std::env::var("TRAIL_DUMP_CYPHER") {
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path);
+        if let Ok(mut file) = file {
+            let _ = writeln!(file, "{cypher}\n----");
+        }
+    }
+    cypher
+}
+
 fn ok(src: &str) -> String {
-    compile(src, Some(&schema())).unwrap_or_else(|e| panic!("expected success, got {e:#?}"))
+    dump(compile(src, Some(&schema())).unwrap_or_else(|e| panic!("expected success, got {e:#?}")))
 }
 
 fn codes(src: &str, with_schema: bool) -> Vec<&'static str> {
@@ -57,17 +74,52 @@ fn explicit_direction_needs_no_schema() {
 }
 
 #[test]
-fn missing_direction_without_schema_is_an_error() {
-    assert_eq!(codes("find a hop a KNOWS b return b", false), ["E206"]);
+fn without_schema_a_hop_reads_left_to_right() {
+    let cypher = compile("find a hop a KNOWS b return b", None).unwrap();
+    assert_eq!(cypher, "MATCH (a)\nMATCH (a)-[:KNOWS]->(b)\nRETURN b");
 }
 
 #[test]
-fn self_referential_edge_is_ambiguous() {
+fn hop_that_fits_both_ways_reads_left_to_right() {
     assert_eq!(
-        codes("find a: Person hop a FOLLOWS b return b", true),
-        ["E207"]
+        ok("find a: Person hop a FOLLOWS b return b"),
+        "MATCH (a:Person)\nMATCH (a)-[:FOLLOWS]->(b)\nRETURN b"
     );
-    ok("find a: Person hop a out FOLLOWS b return b");
+    assert!(ok("find a: Person hop a in FOLLOWS b return b").contains("<-[:FOLLOWS]-"));
+}
+
+#[test]
+fn inline_property_filters() {
+    assert_eq!(
+        ok("find p: Person {name: $n} hop p ACTED_IN m: Movie {released: 1994} return m.title"),
+        "MATCH (p:Person {name: $n})\nMATCH (p)-[:ACTED_IN]->(m:Movie {released: 1994})\nRETURN m.title"
+    );
+    // Stays inside an optional match, where a later `where` would also sit.
+    assert!(
+        ok("find p: Person optional hop p DIRECTED m {released: 2000} return p, m")
+            .contains("OPTIONAL MATCH (p)-[:DIRECTED]->(m {released: 2000})")
+    );
+    assert_eq!(codes("find p: Person {nme: 1} return p", true), ["E205"]);
+    assert_eq!(codes("find p: Person {name: 1} return p", true), ["E220"]);
+}
+
+#[test]
+fn hop_can_open_a_query_when_its_start_is_labelled() {
+    assert_eq!(
+        ok("hop p: Person {name: $n} ACTED_IN m return m.title"),
+        "MATCH (p:Person {name: $n})-[:ACTED_IN]->(m)\nRETURN m.title"
+    );
+    // Unlabelled and unknown is still treated as a typo.
+    assert_eq!(codes("hop pp ACTED_IN m return m", true), ["E201"]);
+    assert!(hint("hop pp ACTED_IN m return m").contains("give it a label"));
+}
+
+#[test]
+fn order_by_is_accepted_for_sort() {
+    assert_eq!(
+        ok("find p: Person return p.name order by p.born desc limit 2"),
+        "MATCH (p:Person)\nRETURN p.name\nORDER BY p.born DESC\nLIMIT 2"
+    );
 }
 
 #[test]
@@ -156,7 +208,6 @@ fn clause_order_is_enforced() {
         codes("find p: Person return p limit 1 sort p.name", true),
         ["E210"]
     );
-    assert_eq!(codes("find p: Person sort p.name return p", true), ["E210"]);
     assert_eq!(codes("find p: Person where p.born > 1", true), ["E211"]);
 }
 
@@ -233,11 +284,6 @@ fn cypher_habits_get_pointed_hints() {
     assert!(hint("MATCH (p:Person) RETURN p").contains("find x: Label"));
     assert!(hint("find p: Person hop p -[:ACTED_IN]-> m return m").contains("no arrow patterns"));
     assert!(hint("find (p:Person) return p").contains("find x: Label"));
-    assert!(hint("find p: Person {name: 'x'} return p").contains("where x.prop = value"));
-    assert!(
-        hint("find p: Person hop p ACTED_IN m: Movie {title: 'x'} return p")
-            .contains("where x.prop = value")
-    );
     assert!(hint("FIND p: Person return p").contains("lowercase"));
     assert!(hint("find p: Person CREATE (q) return p").contains("write `create`"));
     assert!(hint("find p: Person:Actor return p").contains("`&`"));
@@ -258,8 +304,10 @@ fn schema_rejects_edges_to_unknown_labels() {
 const ALL: Options = Options::ALL;
 
 fn ok_all(src: &str) -> String {
-    compile_with(src, Some(&schema()), ALL)
-        .unwrap_or_else(|e| panic!("expected success, got {e:#?}"))
+    dump(
+        compile_with(src, Some(&schema()), ALL)
+            .unwrap_or_else(|e| panic!("expected success, got {e:#?}")),
+    )
 }
 
 fn codes_all(src: &str) -> Vec<&'static str> {
@@ -512,9 +560,9 @@ fn more_operators() {
 fn namespaced_functions_and_chained_access() {
     assert_eq!(
         ok(
-            "return point.distance(point({x: 0}), point({x: 3})), date('2020-01-02').year, a.b.c(1)"
+            "return point.distance(point({x: 0, y: 0}), point({x: 3, y: 4})), date('2020-01-02').year, a.b.c(1)"
         ),
-        "RETURN point.distance(point({x: 0}), point({x: 3})), date(\"2020-01-02\").year, a.b.c(1)"
+        "RETURN point.distance(point({x: 0, y: 0}), point({x: 3, y: 4})), date(\"2020-01-02\").year, a.b.c(1)"
     );
 }
 
@@ -785,9 +833,9 @@ fn collect_subquery() {
 fn map_projection_and_reduce() {
     assert_eq!(
         ok(
-            "find p: Person keep p, 1 as extra return p {.name, .*, age: 2000 - p.born, extra}, p {}, reduce(t = 0, x in [1, 2] | t + x)"
+            "find p: Person keep p, 1 as extra return p {.name, .*, age: 2000 - p.born, extra} as full, p {} as empty, reduce(t = 0, x in [1, 2] | t + x)"
         ),
-        "MATCH (p:Person)\nWITH p, 1 AS extra\nRETURN p {.name, .*, age: 2000 - p.born, extra}, p {}, reduce(t = 0, x IN [1, 2] | t + x)"
+        "MATCH (p:Person)\nWITH p, 1 AS extra\nRETURN p {.name, .*, age: 2000 - p.born, extra} AS full, p {} AS empty, reduce(t = 0, x IN [1, 2] | t + x)"
     );
     assert_eq!(codes("find p: Person return p {.nme}", true), ["E205"]);
     assert_eq!(codes("find p: Person return q {.name}", true), ["E201"]);
@@ -997,4 +1045,40 @@ fn hop_may_bind_its_start() {
         ["E201", "E201"]
     );
     assert!(hint("find m: Movie hop a ACTED_IN m: Person return a").contains("hop a: Person"));
+}
+
+#[test]
+fn unnamed_map_projection_is_named_after_its_variable() {
+    assert_eq!(codes("find p: Person return p {.name}, p", true), ["E214"]);
+    ok("find p: Person return p {.name} as card, p");
+}
+
+#[test]
+fn relationship_name_may_follow_the_target() {
+    assert_eq!(
+        ok("find p: Person hop p ACTED_IN m: Movie as r return r.roles"),
+        ok("find p: Person hop p ACTED_IN as r m: Movie return r.roles")
+    );
+}
+
+#[test]
+fn sort_and_limit_may_come_before_return() {
+    assert_eq!(
+        ok("find p: Person sort p.born limit 1 return p.name"),
+        "MATCH (p:Person)\nWITH *\nORDER BY p.born\nLIMIT 1\nRETURN p.name"
+    );
+}
+
+#[test]
+fn relationship_property_on_a_node_gets_a_pointed_hint() {
+    assert!(
+        hint("find p: Person hop p ACTED_IN m return m.roles").contains("hop a ACTED_IN as r b")
+    );
+    assert!(hint("find p: Person keep p.name return name").contains("as name"));
+}
+
+#[test]
+fn bare_property_name_gets_a_pointed_hint() {
+    assert!(hint("find p: Person return born").contains("`p.born`"));
+    assert!(hint("find p: Person hop p ACTED_IN m return roles").contains("as r b"));
 }

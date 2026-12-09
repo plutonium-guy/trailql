@@ -143,6 +143,8 @@ pub struct Find {
     pub optional: bool,
     pub var: Ident,
     pub labels: Vec<Ident>,
+    /// `find p: Person {name: "Ann"}`: property values the node must have.
+    pub props: Props,
     pub span: Span,
 }
 
@@ -174,6 +176,7 @@ pub struct Hop {
     pub from: Ident,
     /// Labels written on the starting node: `hop d: Person DIRECTED m`.
     pub from_labels: Vec<Ident>,
+    pub from_props: Props,
     /// `None` means "work it out from the schema".
     pub dir: Option<Dir>,
     pub types: Vec<Ident>,
@@ -182,6 +185,7 @@ pub struct Hop {
     /// `None` is the anonymous target `_`.
     pub to: Option<Ident>,
     pub to_labels: Vec<Ident>,
+    pub to_props: Props,
     /// Name for the whole path walked.
     pub path: Option<Ident>,
     pub span: Span,

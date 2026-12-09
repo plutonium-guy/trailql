@@ -1,0 +1,6 @@
+c.name, orders, info
+"Ana", 2, {city: "Lisbon", joined: 2021}
+"Ben", 2, {city: "Berlin", joined: 2022}
+"Chloe", 1, {city: "Paris", joined: 2022}
+"Dev", 1, {city: "Berlin", joined: 2023}
+"Eli", 0, {city: "Lisbon", joined: 2023}

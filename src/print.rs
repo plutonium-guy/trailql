@@ -70,7 +70,7 @@ fn clause(c: &Clause) -> String {
             "{}find {}{}",
             if f.optional { "optional " } else { "" },
             name(&f.var.name),
-            labels(&f.labels)
+            with_props(labels(&f.labels), &f.props)
         ),
         Clause::Hop(h) => hop(h),
         Clause::Where { expr: e, .. } => format!("where {}", expr(e, 0)),
@@ -211,7 +211,7 @@ fn hop(h: &Hop) -> String {
     out.push_str(&format!(
         "hop {}{} ",
         name(&h.from.name),
-        labels(&h.from_labels)
+        with_props(labels(&h.from_labels), &h.from_props)
     ));
     match h.dir {
         Some(Dir::Out) => out.push_str("out "),
@@ -251,11 +251,20 @@ fn hop(h: &Hop) -> String {
         Some(to) => out.push_str(&format!(" {}", name(&to.name))),
         None => out.push_str(" _"),
     }
-    out.push_str(&labels(&h.to_labels));
+    out.push_str(&with_props(labels(&h.to_labels), &h.to_props));
     if let Some(path) = &h.path {
         out.push_str(&format!(" path {}", name(&path.name)));
     }
     out
+}
+
+/// Label text followed by an inline `{prop: value}` filter, if any.
+fn with_props(mut text: String, props: &[(Ident, Expr)]) -> String {
+    if !props.is_empty() {
+        text.push(' ');
+        text.push_str(&map(props));
+    }
+    text
 }
 
 fn labels(list: &[Ident]) -> String {

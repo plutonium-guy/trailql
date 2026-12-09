@@ -62,10 +62,26 @@ hard to scan.
 
 ### Direction from the schema
 
-`hop a REL b` carries no arrow. The compiler works out direction from the
-labels on each end and the schema. Where the schema cannot decide, or there
-is no schema, the writer must say `out`, `in` or `any` in words. There is no
-default direction.
+`hop a REL b` carries no arrow. Where the schema allows only one direction
+between the two ends, the compiler uses it, so nobody has to remember which
+way `DIRECTED` points. Where both fit, or there is no schema, the hop means
+what it says read left to right: `hop a FOLLOWS b` is `a` follows `b`.
+`out`, `in` and `any` override in words.
+
+An earlier version refused the both-ways case and made the writer choose.
+In the model evaluation that was the most common first-attempt error, and
+every repair chose `out`, which is also how a person reads the line. The
+rule was guarding against a mistake nobody made.
+
+### Inline filters, and hops that open a query
+
+`find p: Person {name: $n}` and the same on either end of a hop were left
+out at first to keep one way of filtering. People and models write them
+anyway, they are unambiguous, and inside an `optional hop` they say
+something a following `where` only says by convention. A hop may also bind
+its own start (`hop d: Person DIRECTED m`, or as the first clause when the
+start is labelled). An unknown, unlabelled start stays an error, because
+that is what a misspelt variable looks like.
 
 ### Schema is optional but is the point
 
@@ -185,12 +201,17 @@ The library interface is `compile` / `compile_with` (Trail to Cypher),
 
 ## Known limits
 
-- Generated Cypher is run against Neo4j 5 Community only
-  (`scripts/neo4j-test.sh`, 54 cases over a small fixture graph, covering
-  every clause and expression form, each also run after a round trip
-  through `from-cypher`). Other openCypher databases are
-  untested, and some output (`EXISTS { }`, `COUNT { }`, `shortestPath`) is
-  Neo4j-flavoured.
+- Generated Cypher is verified on Neo4j 5 Community: `scripts/neo4j-test.sh`
+  runs 72 cases over two fixture graphs (movies, and a shop with nine
+  relationship types), each also after a round trip through `from-cypher`
+  and under `EXPLAIN`; `scripts/explain-sweep.sh` has Neo4j plan every query
+  the compiler tests produce.
+- Memgraph accepts most but not all of it. `scripts/memgraph-test.sh`: of
+  the 72 cases, 61 run and return as many rows as Neo4j; 11 are rejected.
+  Those are `shortest` hops (Memgraph has its own path syntax), a label test
+  on a relationship in `where`, `call db.labels()`, `load csv`, and the
+  `drop index` / `drop constraint` commands. Only row counts are compared
+  there, not values. No other database has been tried.
 - With a schema, labels are treated as exclusive when a hop rejoins a bound
   variable (`E216`). A graph whose nodes carry several labels must bind them
   together with `&`.
@@ -199,22 +220,33 @@ The library interface is `compile` / `compile_with` (Trail to Cypher),
   start unless the query filters it (`where b != a`). See
   `docs/language.md`. Compiling adjacent hops into one pattern would restore
   Cypher's behaviour but make it depend on clause adjacency; not done.
-- On the one small evaluation run so far, a model does **not** write Trail
-  better than Cypher. `scripts/llm-eval.py` asks Claude Haiku 18 questions
-  about the movie fixture in each language and compares the rows from Neo4j
-  with a reference query. Cypher: 18 of 18 right at the first attempt.
-  Trail: 14 right at the first attempt, 17 after one round of feeding the
-  compiler's errors back (first version of the guide: 7 and 13). The model
-  has seen a great deal of Cypher and none of Trail, and this schema is
-  small enough that Cypher's usual failure, a wrong direction or a made-up
-  property, does not come up. What the run does show is that the error
-  hints work as a repair loop, and what the misses were: stating a
-  direction for a self-relationship (`FOLLOWS`), putting a label after the
-  wrong name, and one query that was simply wrong. It is one model, one
-  trial per question and one schema; it is a smoke test, not a benchmark.
-  The first run also changed the language: models kept writing
-  `hop d DIRECTED m` with only `m` bound, which is reasonable, so a hop may
-  now bind its start.
+- A model does not write Trail better than Cypher in the evaluation so far;
+  at best it writes it as well. `scripts/llm-eval.py` asks 34 questions over
+  the two fixture graphs in each language and compares the rows from Neo4j
+  with a reference query, allowing one repair round (compiler errors for
+  Trail, database errors for Cypher). One trial per question:
+
+  | Model | Trail, first try | Trail, after repair | Cypher, first try |
+  |---|---|---|---|
+  | Claude Sonnet | 34 | 34 | 34 |
+  | Claude Haiku | 29 | 32 | 34 |
+
+  Run to run, Haiku's first-try Trail score moved between 29 and 30 and
+  Sonnet's between 32 and 34, so differences of one or two are noise. The
+  models have seen a great deal of Cypher and no Trail, and these schemas
+  are too small for Cypher's usual failures (a wrong direction, an invented
+  property) to appear. So the claim "easier for a model" is not shown; what
+  is shown is that a model can pick Trail up from the guide alone and that
+  the error hints work as a repair loop.
+
+  The evaluation did shape the language. The first guide scored 7 of 18 on
+  Haiku. Each of these came from reading what models wrote and deciding
+  they were right: a hop may bind its start, inline `{prop: value}`
+  filters, ambiguous hops read left to right, `sort` and `limit` before
+  `return`, `order by`, a relationship name after the hop's target, and
+  hints for a relationship's property asked of a node. What remains in
+  Haiku's misses is mostly `keep distinct x.prop` without a name, prose
+  mixed into the answer, and plain wrong queries.
 - The guide in `src/prompt.rs` and `docs/language.md` describe the same
   language in two places and must be kept in step by hand.
 - A relationship variable on a variable-length or shortest hop is a list;
@@ -230,9 +262,11 @@ The library interface is `compile` / `compile_with` (Trail to Cypher),
 
 ## Possible next steps
 
-- Run the live cases against Memgraph and Kuzu.
-- Measure model accuracy on Trail against Cypher on a real text-to-query
-  set, with a large schema, several models and repeated trials.
+- A dialect switch for Memgraph (shortest paths, `load csv`, schema
+  commands), and a run against Kuzu.
+- Measure model accuracy on a real text-to-query set with a schema large
+  enough that Cypher's direction and naming mistakes actually occur, with
+  repeated trials.
 - `trail schema` to build the schema file from a live database.
 - The forms listed under "Not covered" in `docs/language.md`, as real
   queries call for them.

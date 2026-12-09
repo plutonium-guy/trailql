@@ -1,0 +1,5 @@
+hop o: Order {status: "delivered"} CONTAINS as line p
+hop p IN_CATEGORY c
+hop c SUBCATEGORY_OF parent
+return parent.name, sum(line.quantity * p.price) as revenue
+sort parent.name

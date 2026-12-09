@@ -848,6 +848,7 @@ impl Cypher<'_> {
                     optional,
                     var: id(&start_name),
                     labels: labels.iter().map(|l| id(l)).collect(),
+                    props: Vec::new(),
                     span,
                 }));
                 Self::prop_conds(&start_name, props, &mut conds);
@@ -900,12 +901,14 @@ impl Cypher<'_> {
                     shortest,
                     from: id(&from_name),
                     from_labels: Vec::new(),
+                    from_props: Vec::new(),
                     dir: Some(dir),
                     types,
                     rel_var: rel_var.as_deref().map(id),
                     range: rel.range,
                     to: to_name.as_deref().map(id),
                     to_labels: to_labels.iter().map(|l| id(l)).collect(),
+                    to_props: Vec::new(),
                     path: path_var.as_deref().map(id),
                     span,
                 }));

@@ -1,0 +1,7 @@
+find c: Customer
+sub (
+  optional hop c PLACED o
+  return count(o) as orders
+)
+return c.name, orders, c {.city, .joined} as info
+sort c.name

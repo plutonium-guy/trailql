@@ -1,0 +1,2 @@
+hop p: Person {name: "Tom Hanks"} ACTED_IN m {released: 1994}
+return p.name, m.title

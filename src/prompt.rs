@@ -17,18 +17,21 @@ A query is a list of clauses, read top to bottom. Keywords are lowercase.
   keep p, count(m) as n           carry values forward; aggregates group by the rest
   return p.name, n                the result columns; exactly one, last
   return distinct p.name          drop duplicate rows (also `keep distinct`)
-  sort n desc, p.name             only right after return or keep; `nulls first` / `nulls last`
+  sort n desc, p.name             after return or keep, or before return to order the
+                                  rows so far; `nulls first` / `nulls last`
   skip 10
   limit 5
 
 Hops
-  hop a REL b                     direction is taken from the schema
+  hop a REL b                     a -REL-> b, as it reads; if the schema only allows
+                                  b -REL-> a, that is used instead
   hop a out REL b                 force a -> b
   hop a in REL b                  force a <- b
   hop a any REL b                 either way
   hop a REL|OTHER b               several relationship types
   hop a out _ b                   any relationship type (direction required)
   hop a REL as r b                name the relationship, then use r.prop
+                                  (`hop a REL b as r` means the same)
   hop a REL*1..3 b                1 to 3 steps; also *2, *2.., *..3, *
   hop a REL _: Label              target you do not need a name for
   hop a REL*1..3 b path p         name the whole path: length(p), nodes(p)
@@ -37,8 +40,10 @@ Hops
   optional hop a REL b            keep a even when there is no match
   optional find g: Genre          same, for a node
   hop a REL b                     where b already exists: a join, no new variable
-  hop d: Person DIRECTED m        where only m exists: d is the new node. One end of
-                                  a hop must already be bound; the other may be new.
+  hop d: Person DIRECTED m        where only m exists: d is the new node
+  hop p: Person ACTED_IN m        a hop may start the query when its start has a label
+  find p: Person {name: "Ann"}    {prop: value} after a name or label filters by equality;
+  hop p ACTED_IN m {released: 1999}   the same on either end of a hop
 
 Labels
   find p: Person & Actor          a node with both labels
@@ -74,8 +79,9 @@ Combining
                                   Every part ends in `return` with the same column names.
 
 Rules
-  - No arrows, no (x:Label) patterns, no {prop: value} filters, no semicolons.
+  - No arrows, no (x:Label) patterns, no semicolons.
   - Every variable is bound by find, hop or each before use.
+  - A label goes right after the name it describes: `hop a: Person ACTED_IN m: Movie`.
   - Aggregates never go in where. Compute with keep, then filter:
       keep p, count(m) as n
       where n > 3
@@ -122,7 +128,7 @@ Writing
   - `link` does not infer direction: the first node is the start. Swap the
     names to point the other way.
   - A query that writes does not need `return`.
-  - `{...}` after a label is only for create and merge, never for find or hop.
+  - In create and merge, `{...}` sets properties; in find and hop it filters.
   foreach x in xs do ( set p.n = x )      run write clauses per list item
   sub ( ... ) batch 1000                  commit the subquery's writes every 1000 rows
 "#;
@@ -175,7 +181,7 @@ pub fn render(schema: Option<&Schema>, options: Options) -> String {
 
     let Some(schema) = schema else {
         out.push_str(
-            "\nNo schema is loaded: every hop must state its direction (out, in or any).\n",
+            "\nNo schema is loaded: a hop reads left to right (a -REL-> b) unless it says `in` or `any`.\n",
         );
         return out;
     };

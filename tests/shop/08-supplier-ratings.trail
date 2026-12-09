@@ -1,0 +1,5 @@
+find s: Supplier
+hop p SUPPLIED_BY s
+hop r: Review ABOUT p
+return s.name, avg(r.rating) as rating, count(r) as reviews
+sort rating desc

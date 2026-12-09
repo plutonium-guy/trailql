@@ -9,8 +9,6 @@ const CLAUSES: &str = "find, hop, where, keep, return, sort, skip, limit, each, 
 
 const NO_ARROWS: &str =
     "Trail has no arrow patterns; write `hop a REL b`, or `hop a out REL b` / `hop a in REL b`";
-const NO_FILTER_MAP: &str =
-    "`{...}` is only for `create` and `merge`; to filter, write `where x.prop = value`";
 
 pub fn parse(src: &str) -> Result<Query, Diagnostic> {
     let toks = lex(src)?;
@@ -205,6 +203,12 @@ impl Parser<'_> {
                 _ if shortest != Shortest::No => Err(self.unexpected("`hop` after `shortest`")),
                 _ => Err(self.unexpected("`find` or `hop` after `optional`")),
             };
+        }
+
+        // `order by` is so common a habit that it is accepted for `sort`.
+        if self.is_word(0, "order") && self.is_word(1, "by") {
+            self.toks[self.pos + 1].tok = Tok::Kw(Kw::Sort);
+            self.pos += 1;
         }
 
         // Clause words that are not reserved: recognised by what follows.
@@ -412,13 +416,12 @@ impl Parser<'_> {
         }
         let var = self.ident("a variable name")?;
         let labels = self.labels()?;
-        if *self.peek() == Tok::LBrace {
-            return Err(self.unexpected("the next clause").hint(NO_FILTER_MAP));
-        }
+        let props = self.props()?;
         Ok(Clause::Find(Find {
             optional,
             var,
             labels,
+            props,
             span: start.to(self.prev_span()),
         }))
     }
@@ -429,6 +432,7 @@ impl Parser<'_> {
         }
         let from = self.ident("the variable to hop from")?;
         let from_labels = self.labels()?;
+        let from_props = self.props()?;
 
         let dir = match self.peek() {
             Tok::Kw(Kw::Out) => Some(Dir::Out),
@@ -468,9 +472,16 @@ impl Parser<'_> {
         }
         let to = self.optional_name("the variable to hop to (or `_` for none)")?;
         let to_labels = self.labels()?;
-        if *self.peek() == Tok::LBrace {
-            return Err(self.unexpected("the next clause").hint(NO_FILTER_MAP));
-        }
+        let to_props = self.props()?;
+        // `hop o CONTAINS p as line`: the relationship's name is also
+        // accepted at the end, where people tend to put it.
+        let rel_var = match rel_var {
+            None if *self.peek() == Tok::Kw(Kw::As) => {
+                self.bump();
+                Some(self.ident("a name for the relationship")?)
+            }
+            other => other,
+        };
 
         let path = if self.is_word(0, "path") && matches!(self.nth(1), Tok::Ident(_)) {
             self.bump();
@@ -484,12 +495,14 @@ impl Parser<'_> {
             shortest,
             from,
             from_labels,
+            from_props,
             dir,
             types,
             rel_var,
             range,
             to,
             to_labels,
+            to_props,
             path,
             span: start.to(self.prev_span()),
         }))

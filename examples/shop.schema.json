@@ -1,0 +1,22 @@
+{
+  "nodes": {
+    "Customer": { "name": "string", "city": "string", "joined": "int" },
+    "Order": { "id": "int", "placed": "string", "status": "string" },
+    "Product": { "sku": "string", "name": "string", "price": "float" },
+    "Category": { "name": "string" },
+    "Supplier": { "name": "string", "country": "string" },
+    "Review": { "rating": "int", "text": "string" },
+    "Warehouse": { "city": "string" }
+  },
+  "edges": [
+    { "type": "PLACED", "from": "Customer", "to": "Order" },
+    { "type": "CONTAINS", "from": "Order", "to": "Product", "props": { "quantity": "int" } },
+    { "type": "IN_CATEGORY", "from": "Product", "to": "Category" },
+    { "type": "SUBCATEGORY_OF", "from": "Category", "to": "Category" },
+    { "type": "SUPPLIED_BY", "from": "Product", "to": "Supplier" },
+    { "type": "WROTE", "from": "Customer", "to": "Review" },
+    { "type": "ABOUT", "from": "Review", "to": "Product" },
+    { "type": "REFERRED", "from": "Customer", "to": "Customer" },
+    { "type": "STOCKS", "from": "Warehouse", "to": "Product", "props": { "units": "int" } }
+  ]
+}

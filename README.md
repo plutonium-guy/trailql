@@ -4,8 +4,7 @@ A small graph query language that compiles to Cypher. Built to be easy for
 people to read and hard for language models to get wrong.
 
 ```
-find p: Person
-where p.name = $actor
+find p: Person {name: $actor}
 hop p ACTED_IN m: Movie
 hop m DIRECTED d: Person
 keep d, count(m) as films
@@ -18,8 +17,7 @@ limit 5
 compiles to
 
 ```cypher
-MATCH (p:Person)
-WHERE p.name = $actor
+MATCH (p:Person {name: $actor})
 MATCH (p)-[:ACTED_IN]->(m:Movie)
 MATCH (m)<-[:DIRECTED]-(d:Person)
 WITH d, count(m) AS films
@@ -82,11 +80,11 @@ Add `--json` to any command but `prompt` for machine-readable output:
   "ok": false,
   "errors": [
     {
-      "code": "E207",
-      "message": "`FOLLOWS` can go either way between `Person` and any node",
-      "line": 1,
-      "column": 22,
-      "hint": "say which: `hop a out FOLLOWS b`, `in`, or `any`"
+      "code": "E205",
+      "message": "`Movie` has no property `titel`",
+      "line": 3,
+      "column": 10,
+      "hint": "did you mean `title`?"
     }
   ]
 }
@@ -169,11 +167,11 @@ match compile("find p: Person return p.name", Some(&schema)) {
   format and every error code.
 - [docs/design.md](docs/design.md): what Trail is for, the decisions behind
   it, what it leaves out, and how the code is laid out.
-- [examples/](examples/): a sample schema and query.
+- [examples/](examples/): two sample schemas and a query.
 
 ## Status
 
-Version 0.3. Reads (patterns, paths, shortest paths, aggregation, `case`,
+Version 0.4. Reads (patterns, paths, shortest paths, aggregation, `case`,
 lists, maps, map projections, `reduce`, pattern subqueries, `sub` subqueries,
 `union`), writes, `foreach`, `load csv`, procedure calls, index and
 constraint commands, type and function-name checks, and conversion from
@@ -184,13 +182,17 @@ Cypher. What is still missing from Cypher is listed in
 
 ```sh
 cargo test                # compiler and converter: text in, text or error codes out
-scripts/neo4j-test.sh     # live: runs tests/neo4j/*.trail in Neo4j 5 (needs Docker)
+scripts/neo4j-test.sh     # live: 72 cases over two graphs in Neo4j 5 (needs Docker)
 scripts/neo4j-test.sh --roundtrip   # same, after Trail -> Cypher -> Trail -> Cypher
-scripts/llm-eval.py haiku           # a model writes Trail and Cypher for 18 questions (needs `claude`)
+scripts/neo4j-test.sh --explain     # only ask Neo4j to plan each query
+scripts/explain-sweep.sh            # Neo4j plans every query the compiler tests produce
+scripts/memgraph-test.sh            # compatibility report against Memgraph
+scripts/llm-eval.py haiku           # a model answers 34 questions in Trail and in Cypher (needs `claude`)
 scripts/neo4j-test.sh --down    # remove the test container
 ```
 
 The live test starts a `neo4j:5-community` container with no published
-ports, loads `tests/neo4j/fixture.cypher`, compiles each case, runs it with
+ports, loads each suite's `fixture.cypher` (`tests/neo4j`, `tests/shop`),
+compiles each case, runs it with
 `cypher-shell` and compares the rows with the case's `.expected` file. Use
 `--bless` to rewrite the expected files after checking a change by hand.

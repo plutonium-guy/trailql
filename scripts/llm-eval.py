@@ -4,6 +4,7 @@ and count how often the rows match a reference query.
 
     scripts/neo4j-test.sh            # leaves the test container running
     scripts/llm-eval.py [model]      # model as accepted by `claude --model`
+                                     # 34 questions over two schemas
     scripts/neo4j-test.sh --down
 
 Needs the `claude` command. Each arm gets the same schema and one chance to
@@ -18,12 +19,11 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 TRAIL = ROOT / "target/debug/trail"
-SCHEMA = ROOT / "examples/movies.schema.json"
 CONTAINER = "trail-neo4j-test"
 MODEL = sys.argv[1] if len(sys.argv) > 1 else "haiku"
 
 # (question, reference Cypher)
-QUESTIONS = [
+MOVIES = [
     ("Titles of movies released after 1994.",
      "MATCH (m:Movie) WHERE m.released > 1994 RETURN m.title"),
     ("Names of the people who acted in the movie titled Apollo 13.",
@@ -63,6 +63,50 @@ QUESTIONS = [
 ]
 
 
+SHOP = [
+    ("Names of the customers whose city is Berlin.",
+     "MATCH (c:Customer {city: 'Berlin'}) RETURN c.name"),
+    ("For each order: its id, then its total value (quantity times product price, summed over its lines).",
+     "MATCH (o:Order)-[l:CONTAINS]->(p) RETURN o.id, sum(l.quantity * p.price)"),
+    ("Names of the products that are not in any order.",
+     "MATCH (p:Product) WHERE NOT (:Order)-[:CONTAINS]->(p) RETURN p.name"),
+    ("For each customer who placed at least one order: their name, then their number of orders.",
+     "MATCH (c:Customer)-[:PLACED]->(o) RETURN c.name, count(o)"),
+    ("Names of the products supplied by a supplier whose country is SE.",
+     "MATCH (p:Product)-[:SUPPLIED_BY]->(:Supplier {country: 'SE'}) RETURN p.name"),
+    ("Names of the customers that the customer named Ana referred.",
+     "MATCH (:Customer {name: 'Ana'})-[:REFERRED]->(c) RETURN c.name"),
+    ("Name of the customer who referred the customer named Eli.",
+     "MATCH (c)-[:REFERRED]->(:Customer {name: 'Eli'}) RETURN c.name"),
+    ("For each product that has at least one review: its name, then its average rating.",
+     "MATCH (r:Review)-[:ABOUT]->(p:Product) RETURN p.name, avg(r.rating)"),
+    ("Names of the products whose category is a direct subcategory of the category named Electronics.",
+     "MATCH (p:Product)-[:IN_CATEGORY]->()-[:SUBCATEGORY_OF]->(:Category {name: 'Electronics'}) RETURN p.name"),
+    ("Names, without duplicates, of the customers who placed an order containing a product supplied by the supplier named Acme.",
+     "MATCH (c:Customer)-[:PLACED]->()-[:CONTAINS]->()-[:SUPPLIED_BY]->(:Supplier {name: 'Acme'}) RETURN DISTINCT c.name"),
+    ("For each supplier: its name, then the number of products it supplies.",
+     "MATCH (p:Product)-[:SUPPLIED_BY]->(s:Supplier) RETURN s.name, count(p)"),
+    ("Names, without duplicates, of the customers who wrote a review with a rating below 3.",
+     "MATCH (c:Customer)-[:WROTE]->(r:Review) WHERE r.rating < 3 RETURN DISTINCT c.name"),
+    ("For each warehouse: its city, then the total number of units it stocks across all products.",
+     "MATCH (w:Warehouse)-[s:STOCKS]->() RETURN w.city, sum(s.units)"),
+    ("Names of the customers who have placed no orders.",
+     "MATCH (c:Customer) WHERE NOT (c)-[:PLACED]->() RETURN c.name"),
+    ("Names of the products that were ordered by more than one distinct customer.",
+     "MATCH (c:Customer)-[:PLACED]->()-[:CONTAINS]->(p:Product) WITH p, count(DISTINCT c) AS n WHERE n > 1 RETURN p.name"),
+    ("Names of the customers who were referred by a customer that the customer named Ana referred.",
+     "MATCH (:Customer {name: 'Ana'})-[:REFERRED]->()-[:REFERRED]->(c) RETURN c.name"),
+]
+
+# name: (schema file, fixture, questions)
+SUITES = {
+    "movies": ("examples/movies.schema.json", "tests/neo4j/fixture.cypher", MOVIES),
+    "shop": ("examples/shop.schema.json", "tests/shop/fixture.cypher", SHOP),
+}
+SCHEMA = None
+GUIDE = CYPHER_SYSTEM = ""
+
+
 def sh(args, stdin=None):
     return subprocess.run(args, input=stdin, capture_output=True, text=True)
 
@@ -84,9 +128,6 @@ def run(cypher):
     return sorted(done.stdout.strip().splitlines()[1:]), None
 
 
-GUIDE = sh([str(TRAIL), "prompt", "-s", str(SCHEMA)]).stdout
-SCHEMA_TEXT = GUIDE[GUIDE.index("\nSchema\n"):]
-CYPHER_SYSTEM = "You write graph queries in Cypher for Neo4j 5.\n" + SCHEMA_TEXT
 ONLY = ("\n\nWrite names and numbers from the question into the query as literals, not parameters."
         "\nReply with the query only: no explanation, no code fence.")
 
@@ -138,15 +179,29 @@ def judge(item):
     return out
 
 
-with ThreadPoolExecutor(6) as pool:
-    results = list(pool.map(judge, QUESTIONS))
+results = []
+for suite, (schema, fixture, questions) in SUITES.items():
+    SCHEMA = ROOT / schema
+    GUIDE = sh([str(TRAIL), "prompt", "-s", str(SCHEMA)]).stdout
+    CYPHER_SYSTEM = ("You write graph queries in Cypher for Neo4j 5.\n"
+                     + GUIDE[GUIDE.index("\nSchema\n"):])
+    loaded = sh(["docker", "exec", "-i", CONTAINER, "cypher-shell"],
+                stdin=(ROOT / fixture).read_text())
+    assert loaded.returncode == 0, loaded.stderr
+    with ThreadPoolExecutor(6) as pool:
+        batch = list(pool.map(judge, questions))
+    for r in batch:
+        r["suite"] = suite
+    results += batch
 
 print(f"model: {MODEL}, questions: {len(results)}\n")
-for name in ("trail", "cypher"):
-    first = sum(r[name]["right"] and r[name]["attempts"] == 1 for r in results)
-    final = sum(r[name]["right"] for r in results)
-    ran = sum(r[name]["ran"] for r in results)
-    print(f"{name:7} right first try {first:2}   right after one repair {final:2}   ran at all {ran:2}")
+for suite in list(SUITES) + ["all"]:
+    part = [r for r in results if suite in ("all", r["suite"])]
+    for name in ("trail", "cypher"):
+        first = sum(r[name]["right"] and r[name]["attempts"] == 1 for r in part)
+        final = sum(r[name]["right"] for r in part)
+        print(f"{suite:7} {name:7} right first try {first:2}/{len(part)}"
+              f"   right after one repair {final:2}/{len(part)}")
 print()
 for i, r in enumerate(results, 1):
     for name in ("trail", "cypher"):

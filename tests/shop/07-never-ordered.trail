@@ -1,0 +1,3 @@
+find p: Product
+where not exists(hop _o: Order CONTAINS p)
+return p.name
