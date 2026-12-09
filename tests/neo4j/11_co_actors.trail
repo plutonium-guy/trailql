@@ -1,0 +1,8 @@
+# Each hop is its own MATCH, so the walk may come straight back to `a`.
+# `where b != a` is what excludes Meg herself.
+find a: Person
+where a.name = "Meg Ryan"
+hop a ACTED_IN m
+hop m ACTED_IN b
+where b != a
+return distinct b.name

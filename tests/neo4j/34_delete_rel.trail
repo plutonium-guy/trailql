@@ -1,0 +1,8 @@
+find p: Person
+hop p out FOLLOWS as r q
+where q.name = "Tom Hanks"
+delete r
+keep count(*) as deleted
+find a: Person
+hop a out FOLLOWS b
+return deleted, count(*) as remaining

@@ -1,0 +1,6 @@
+find p: Person
+optional hop p DIRECTED m
+keep p, min(m.released) as first
+return p.name, first
+sort first nulls first, p.name
+limit 5

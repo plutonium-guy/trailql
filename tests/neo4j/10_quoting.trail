@@ -1,0 +1,5 @@
+# Names that are Cypher keywords must come out quoted.
+find `match`: Person
+keep `match`.name as `order`, `match`.born as born
+where born < 1950
+return `order`, born as `limit`

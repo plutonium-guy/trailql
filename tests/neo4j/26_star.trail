@@ -1,0 +1,5 @@
+find p: Person where p.name = "Ron Howard"
+hop p DIRECTED m
+keep *, m.released - p.born as age
+keep p.name as director, m.title as title, age
+return *

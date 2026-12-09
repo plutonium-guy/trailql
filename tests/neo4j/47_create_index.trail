@@ -1,0 +1,1 @@
+create index person_born on Person (born)

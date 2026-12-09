@@ -1,0 +1,7 @@
+# Pairs who acted in the same movie and where one follows the other.
+find a: Person
+hop a ACTED_IN m
+hop m ACTED_IN b: Person
+hop a out FOLLOWS b
+return a.name, b.name, m.title
+sort a.name, m.title

@@ -1,0 +1,8 @@
+# `where` straight after a write, and a read straight after a write.
+find p: Person
+set p.born = p.born + 100
+where p.born > 2058
+find m: Movie
+where m.released = 2000
+return p.name, m.title
+sort p.name

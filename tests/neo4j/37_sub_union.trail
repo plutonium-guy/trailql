@@ -1,0 +1,9 @@
+# Sorting and limiting across a union needs it wrapped in a sub.
+sub (
+  find p: Person return p.name as name
+  union
+  find m: Movie return m.title as name
+)
+return name
+sort name
+limit 3

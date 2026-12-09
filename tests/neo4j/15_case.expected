@@ -1,0 +1,8 @@
+p.name, era, is_tom
+"Gary Sinise", "mid", 0
+"Kevin Bacon", "young", 0
+"Meg Ryan", "young", 0
+"Nora Ephron", "old", 0
+"Robert Zemeckis", "mid", 0
+"Ron Howard", "mid", 0
+"Tom Hanks", "mid", 1

@@ -1,0 +1,5 @@
+find p: Person
+hop p ACTED_IN as r m
+where m.released != 1995 and "Forrest" in r.roles or p.name = 'Gary Sinise' and m.released == 1995
+return p.name, m.title, r.roles
+sort p.name

@@ -1,0 +1,5 @@
+# exists(...) as a filter, count(...) as a value.
+find p: Person
+where exists(hop p ACTED_IN m where m.released < 1995)
+return p.name, count(hop p ACTED_IN _) as roles
+sort p.name

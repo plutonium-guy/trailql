@@ -1,0 +1,8 @@
+find g: Genre
+where g.name = "Romance"
+detach delete g
+keep count(*) as gone
+find m: Movie
+optional hop m IN_GENRE x
+return gone, m.title, x.name
+sort m.title

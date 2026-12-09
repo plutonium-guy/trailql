@@ -1,0 +1,5 @@
+find a: Person
+where a.name = "Gary Sinise"
+hop a out FOLLOWS*1..3 b
+return b.name
+sort b.name

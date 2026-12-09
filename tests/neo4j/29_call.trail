@@ -1,0 +1,4 @@
+call db.labels() yield label
+where label != "Actor"
+return label
+sort label

@@ -1,0 +1,7 @@
+# Same walk without the filter: Meg is her own co-actor.
+find a: Person
+where a.name = "Meg Ryan"
+hop a ACTED_IN m
+hop m ACTED_IN b
+return distinct b.name
+sort b.name

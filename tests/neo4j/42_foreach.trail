@@ -1,0 +1,9 @@
+find p: Person
+where p.name = "Tom Hanks"
+foreach y in [1, 2, 3] do (
+  set p.born = p.born + y
+  foreach n in ["A", "B"] do ( create _: Genre {name: n + toString(y)} )
+)
+keep p
+find g: Genre
+return p.born, count(g) as genres

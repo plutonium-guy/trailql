@@ -1,0 +1,4 @@
+# Nothing is in scope after the create, so Cypher's `WITH *` would be an error.
+create _: Genre {name: "Horror"}
+find g: Genre
+return count(g) as genres

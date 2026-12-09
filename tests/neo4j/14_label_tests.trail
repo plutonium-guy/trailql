@@ -1,0 +1,5 @@
+find p: Person
+where p is not Actor and p.born > 1955
+hop p ACTED_IN|DIRECTED as r m
+where r is ACTED_IN and m is Movie
+return distinct p.name

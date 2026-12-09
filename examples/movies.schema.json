@@ -1,0 +1,14 @@
+{
+  "nodes": {
+    "Person": { "name": "string", "born": "int" },
+    "Movie": { "title": "string", "released": "int", "tagline": "string" },
+    "Genre": { "name": "string" },
+    "Actor": { "awards": "int" }
+  },
+  "edges": [
+    { "type": "ACTED_IN", "from": "Person", "to": "Movie", "props": { "roles": "list of string" } },
+    { "type": "DIRECTED", "from": "Person", "to": "Movie" },
+    { "type": "IN_GENRE", "from": "Movie", "to": "Genre" },
+    { "type": "FOLLOWS", "from": "Person", "to": "Person" }
+  ]
+}

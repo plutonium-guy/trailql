@@ -1,0 +1,4 @@
+find a: Person where a.name = "Meg Ryan"
+find b: Person where b.name = "Kevin Bacon"
+all shortest hop a any FOLLOWS*..4 b path p
+return count(p) as paths, min(length(p)) as hops

@@ -1,0 +1,6 @@
+# A shortest hop with no path name still has to be valid Cypher.
+find a: Person where a.name = "Gary Sinise"
+shortest hop a out FOLLOWS b
+where b != a
+return b.name
+sort b.name

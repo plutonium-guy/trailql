@@ -1,0 +1,2 @@
+p.name, r.roles, m.tagline
+"New Actor", ["Wilson"], "At the edge of the world"

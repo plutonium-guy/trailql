@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Trail and Cypher converter</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="top">
+  <h1>Trail <span class="both-ways" aria-hidden="true">⇄</span><span class="sr">and</span> Cypher</h1>
+  <p class="lede">Type in either side. The other side follows. Everything runs in this page; nothing is sent anywhere.</p>
+  <label class="example">Start from
+    <select id="example"></select>
+  </label>
+</header>
+
+<main class="bench">
+  <section class="pane" data-side="trail" aria-labelledby="trail-title">
+    <div class="pane-head">
+      <h2 id="trail-title">Trail</h2>
+      <span class="role" id="trail-role"></span>
+      <button type="button" id="tidy">Tidy</button>
+      <button type="button" class="copy" data-copy="trail">Copy</button>
+    </div>
+    <div class="editor">
+      <pre class="lines" id="trail-lines" aria-hidden="true"></pre>
+      <textarea id="trail" spellcheck="false" autocapitalize="off" autocomplete="off" aria-label="Trail query"></textarea>
+    </div>
+    <ul class="problems" id="trail-problems" aria-live="polite"></ul>
+  </section>
+
+  <div class="path" aria-hidden="true"><span class="blaze" id="blaze"></span></div>
+
+  <section class="pane" data-side="cypher" aria-labelledby="cypher-title">
+    <div class="pane-head">
+      <h2 id="cypher-title">Cypher</h2>
+      <span class="role" id="cypher-role"></span>
+      <button type="button" class="copy" data-copy="cypher">Copy</button>
+    </div>
+    <div class="editor">
+      <pre class="lines" id="cypher-lines" aria-hidden="true"></pre>
+      <textarea id="cypher" spellcheck="false" autocapitalize="off" autocomplete="off" aria-label="Cypher query"></textarea>
+    </div>
+    <ul class="problems" id="cypher-problems" aria-live="polite"></ul>
+  </section>
+</main>
+
+<section class="settings" aria-labelledby="settings-title">
+  <h2 id="settings-title">When turning Trail into Cypher</h2>
+  <fieldset class="allow">
+    <legend>Allow the query to</legend>
+    <label><input type="checkbox" id="allow-write"> change data</label>
+    <label><input type="checkbox" id="allow-call"> call procedures</label>
+    <label><input type="checkbox" id="allow-load"> load CSV files</label>
+    <label><input type="checkbox" id="allow-schema"> change indexes and constraints</label>
+  </fieldset>
+  <details class="schema" id="schema-box">
+    <summary>Graph schema <span id="schema-state"></span></summary>
+    <p>With a schema, Trail works out hop directions for you and catches unknown labels, relationships and properties. Leave it empty to skip those checks; hops then need <code>out</code>, <code>in</code> or <code>any</code>.</p>
+    <textarea id="schema" spellcheck="false" aria-label="Schema as JSON" rows="12"></textarea>
+    <p class="schema-error" id="schema-error" role="alert"></p>
+  </details>
+</section>
+
+<footer class="foot">
+  <p>Cypher that Trail cannot express exactly is refused with a reason instead of being converted loosely. <span id="version"></span></p>
+</footer>
+
+<script type="module" src="app.js"></script>
+</body>
+</html>

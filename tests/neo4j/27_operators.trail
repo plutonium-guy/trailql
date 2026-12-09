@@ -1,0 +1,3 @@
+return true xor false as a, true xor true as b, 2 ^ 3 as p, -2 ^ 2 as q, 2 * 3 ^ 2 as r,
+  point.distance(point({x: 0, y: 0}), point({x: 3, y: 4})) as d,
+  toUpper("a") + "b" as s, date("2020-03-04").year as y

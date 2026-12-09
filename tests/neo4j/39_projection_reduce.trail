@@ -1,0 +1,5 @@
+find p: Person
+where p.born < 1952
+return p {.name, age: 2000 - p.born} as person,
+  reduce(total = 0, x in [1, 2, 3] | total + x) as total
+sort p.name

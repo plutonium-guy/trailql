@@ -1,0 +1,3 @@
+find p: Person where p.born < 1950 return p.name as name
+union
+find m: Movie where m.released > 1999 return m.title as name

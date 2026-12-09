@@ -1,0 +1,10 @@
+# People connected to a Drama movie by acting or directing; second page of two.
+find g: Genre
+where g.name = "Drama"
+hop g in IN_GENRE m: Movie
+hop m any ACTED_IN|DIRECTED p: Person
+hop p any FOLLOWS _
+return distinct p.name
+sort p.name
+skip 2
+limit $n

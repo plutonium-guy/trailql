@@ -1,0 +1,1 @@
+create constraint person_name on Person (name) unique

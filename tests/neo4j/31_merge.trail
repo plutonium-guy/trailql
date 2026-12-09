@@ -1,0 +1,8 @@
+merge p: Person {name: "Tom Hanks"}
+on create set p.born = 0
+on match set p.born = p.born + 1
+merge q: Person {name: "Brand New"}
+on create set q.born = 2000
+find m: Movie where m.title = "Apollo 13"
+merge link q ACTED_IN m
+return p.born, q.born, count(hop q ACTED_IN _) as roles

@@ -1,0 +1,184 @@
+/* Palette taken from a waymarked footpath map: lichen paper, spruce ink,
+   the yellow of a painted blaze, lake blue for the Cypher bank. */
+:root {
+  --paper: #edf0e6;
+  --sheet: #fbfcf7;
+  --ink: #14342b;
+  --moss: #557a5d;
+  --blaze: #f0b90b;
+  --lake: #1f4e79;
+  --fault: #a3261d;
+  --rule: #c5cdb9;
+  --ui: "Avenir Next", "Seravek", "Segoe UI", "Helvetica Neue", sans-serif;
+  --code: ui-monospace, "SF Mono", "Cascadia Code", Menlo, Consolas, monospace;
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  padding: clamp(1rem, 3vw, 2.5rem);
+  background: var(--paper);
+  color: var(--ink);
+  font: 1rem/1.5 var(--ui);
+}
+
+.sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+
+.top {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  align-items: end;
+  gap: 0.25rem 2rem;
+  margin-bottom: 1.5rem;
+}
+.top h1 {
+  margin: 0;
+  font-size: clamp(2rem, 5vw, 3.25rem);
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  line-height: 1.05;
+}
+.both-ways { color: var(--moss); font-weight: 400; padding: 0 0.1em; }
+.lede { grid-column: 1; margin: 0; max-width: 60ch; color: var(--moss); }
+.example { grid-column: 2; grid-row: 1 / span 2; font-size: 0.9rem; color: var(--moss); }
+
+select, button {
+  font: inherit;
+  color: var(--ink);
+  background: var(--sheet);
+  border: 1px solid var(--rule);
+  border-radius: 4px;
+  padding: 0.25rem 0.6rem;
+}
+button { cursor: pointer; font-size: 0.85rem; }
+button:hover { border-color: var(--ink); }
+:focus-visible { outline: 3px solid var(--blaze); outline-offset: 2px; }
+
+/* The bench: two banks and the path between them. */
+.bench {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 2.5rem minmax(0, 1fr);
+  align-items: stretch;
+}
+
+.pane { display: flex; flex-direction: column; min-width: 0; }
+.pane-head { display: flex; align-items: baseline; gap: 0.6rem; padding-bottom: 0.4rem; }
+.pane-head h2 { margin: 0; font-size: 1.15rem; font-weight: 600; }
+.pane[data-side="cypher"] h2 { color: var(--lake); }
+.role { flex: 1; font-size: 0.85rem; color: var(--moss); }
+
+.editor {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  flex: 1;
+  min-height: 22rem;
+  background: var(--sheet);
+  border: 1px solid var(--rule);
+  border-top: 3px solid var(--ink);
+  overflow: auto;
+}
+.pane[data-side="cypher"] .editor { border-top-color: var(--lake); }
+.pane.stale .editor textarea { opacity: 0.45; }
+
+.lines, .editor textarea {
+  margin: 0;
+  padding: 0.9rem 0;
+  font: 0.9rem/1.6 var(--code);
+  tab-size: 2;
+}
+.lines {
+  padding-inline: 0.75rem 0.6rem;
+  text-align: right;
+  color: var(--rule);
+  user-select: none;
+}
+.lines .bad { color: var(--fault); font-weight: 700; }
+.editor textarea {
+  width: 100%;
+  min-height: 100%;
+  padding-right: 0.9rem;
+  border: 0;
+  resize: none;
+  overflow-x: auto;
+  overflow-y: hidden;
+  white-space: pre;
+  background: transparent;
+  color: var(--ink);
+}
+.editor textarea:focus { outline: none; }
+.editor:focus-within { box-shadow: 0 0 0 3px var(--blaze); }
+
+/* The waymarked path: a dashed track with one painted blaze that sits
+   beside the bank the query is travelling towards. */
+.path {
+  position: relative;
+  margin-top: 2.3rem;
+  background: repeating-linear-gradient(to right, var(--moss) 0 6px, transparent 6px 12px) center 2.5rem / 100% 2px no-repeat;
+}
+.blaze {
+  position: absolute;
+  top: calc(2.5rem - 0.45rem);
+  left: calc(50% - 0.45rem);
+  width: 0.9rem;
+  height: 0.9rem;
+  background: var(--blaze);
+  border: 2px solid var(--ink);
+  transform: translateX(0.7rem) rotate(45deg);
+  transition: transform 0.25s ease;
+}
+.blaze.to-trail { transform: translateX(-0.7rem) rotate(45deg); }
+@media (prefers-reduced-motion: reduce) { .blaze { transition: none; } }
+
+.problems { list-style: none; margin: 0.6rem 0 0; padding: 0; font-size: 0.9rem; }
+.problems li { padding: 0.5rem 0 0.5rem 0.75rem; border-left: 3px solid var(--fault); margin-bottom: 0.5rem; }
+.problems button {
+  all: unset;
+  cursor: pointer;
+  font: 0.8rem var(--code);
+  color: var(--fault);
+  text-decoration: underline;
+  margin-right: 0.5rem;
+}
+.problems button:focus-visible { outline: 3px solid var(--blaze); }
+.problems .hint { display: block; color: var(--moss); }
+
+.settings {
+  margin-top: 2rem;
+  padding-top: 1rem;
+  border-top: 1px solid var(--rule);
+  max-width: 72rem;
+}
+.settings h2 { margin: 0 0 0.6rem; font-size: 1rem; font-weight: 600; }
+.allow { border: 0; margin: 0 0 0.8rem; padding: 0; display: flex; flex-wrap: wrap; gap: 0.3rem 1.4rem; }
+.allow legend { padding: 0; float: left; margin-right: 1.4rem; color: var(--moss); }
+.allow input { accent-color: var(--ink); }
+.schema summary { cursor: pointer; font-weight: 600; }
+.schema summary span { font-weight: 400; color: var(--moss); }
+.schema p { max-width: 70ch; margin: 0.5rem 0; }
+.schema textarea {
+  width: 100%;
+  max-width: 48rem;
+  font: 0.85rem/1.5 var(--code);
+  color: var(--ink);
+  background: var(--sheet);
+  border: 1px solid var(--rule);
+  padding: 0.6rem;
+}
+.schema-error { color: var(--fault); }
+.schema-error:empty { display: none; }
+code { font: 0.9em var(--code); }
+
+.foot { margin-top: 2rem; font-size: 0.85rem; color: var(--moss); max-width: 70ch; }
+
+@media (max-width: 760px) {
+  .top { grid-template-columns: 1fr; }
+  .example { grid-column: 1; grid-row: auto; }
+  .example select { max-width: 100%; }
+  .top > * { min-width: 0; }
+  .bench { grid-template-columns: 1fr; }
+  .path { height: 2.5rem; margin: 0.5rem 0; background: repeating-linear-gradient(to bottom, var(--moss) 0 6px, transparent 6px 12px) center / 2px 100% no-repeat; }
+  .blaze { top: calc(50% - 0.45rem); transform: translateY(0.5rem) rotate(45deg); }
+  .blaze.to-trail { transform: translateY(-0.5rem) rotate(45deg); }
+  .editor { min-height: 14rem; }
+}

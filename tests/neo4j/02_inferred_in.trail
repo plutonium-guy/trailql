@@ -1,0 +1,6 @@
+# Starts at the Movie end, so ACTED_IN must be followed backwards. String has an apostrophe.
+find m: Movie
+where m.title = "You've Got Mail"
+hop m ACTED_IN a
+return a.name
+sort a.name

@@ -1,0 +1,3 @@
+find p: Person where p.name = "Tom Hanks"
+optional find g: Genre where g.name = "Horror"
+return p.name, g.name

@@ -1,0 +1,5 @@
+find p: Person where p.name = "Meg Ryan"
+find t: Person where t.name = "Tom Hanks"
+set p += {born: 1962}, p: Actor
+remove p.name, t: Actor
+return p.born, p.name, p is Actor as meg_actor, t is Actor as tom_actor

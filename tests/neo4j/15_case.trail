@@ -1,0 +1,5 @@
+find p: Person
+return p.name,
+  case when p.born < 1950 then "old" when p.born < 1957 then "mid" else "young" end as era,
+  case p.name when "Tom Hanks" then 1 else 0 end as is_tom
+sort p.name
