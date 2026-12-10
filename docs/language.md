@@ -22,7 +22,7 @@ Contents: [Clauses](#clauses) · [Select](#select-steps-and-grouping) ·
 | `join a REL b: Label` | Follow a relationship from `a` to `b`. | `MATCH (a)-[:REL]->(b:Label)` |
 | `left join a REL b` | The same, but keep the row when nothing matches. | `OPTIONAL MATCH ...` |
 | `where <condition>` | Filter what is in scope. | `WHERE ...` |
-| `each x in <list>` | One row per item of the list. | `UNWIND <list> AS x` |
+| `each x in <list>` | One row per item of the list. An item that may be a node (of a collected list, a parameter, `nodes(...)`) can be joined from. | `UNWIND <list> AS x` |
 | `select <values>` | Last: the result columns. Earlier: a step that carries values forward. | `RETURN ...` / `WITH ...` |
 | `having <condition>` | Filter the rows of the final `select`. | `WITH ... WHERE ... RETURN` |
 | `order by a desc, b` | Order rows. `nulls first` / `nulls last` per key. | `ORDER BY ...` |

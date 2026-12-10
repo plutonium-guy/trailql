@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- An item of a list that may hold nodes can be joined from:
+  `each m in ring` then `join m PLACED o`. That covers a collected list, a
+  parameter, `nodes(...)`, a property, a slice and a list of nodes. It was
+  `E215` before. A list written out as values (`[1, 2]`) still is.
+
 ## 0.7.0
 
 - `E230`: a `where` straight after a `left join` that compares a value from

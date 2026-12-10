@@ -1569,6 +1569,39 @@ fn the_relationships_of_a_long_join_are_checked_one_by_one() {
 }
 
 #[test]
+fn an_item_of_a_list_that_may_hold_nodes_can_be_joined_from() {
+    // A collected list, a parameter, `nodes(...)`, a list of nodes: any of
+    // them may hold nodes, so a join from an item is let through.
+    assert_eq!(
+        ok(
+            "from p: Person keep collect(p) as ring each m in ring join m ACTED_IN o: Movie select o.title"
+        ),
+        "MATCH (p:Person)\nWITH collect(p) AS ring\nUNWIND ring AS m\n\
+         MATCH (m)-[:ACTED_IN]->(o:Movie)\nRETURN o.title"
+    );
+    ok("each m in $people join m ACTED_IN o: Movie select o.title");
+    ok("each m in nodes($path) join m ACTED_IN o: Movie select o.title");
+    ok("from p: Person from q: Person each m in [p, q] join m ACTED_IN o: Movie select o.title");
+    // Nothing is known of such a node, so nothing is claimed about it.
+    ok("each m in $people where m > 1 select m.anything, m + 1");
+    // A list written out as values holds no nodes.
+    assert_eq!(
+        codes(
+            "each m in [1, 2] join m ACTED_IN o: Movie select o.title",
+            true
+        ),
+        ["E215"]
+    );
+    assert_eq!(
+        codes(
+            "from p: Person each m in [p, 1] join m ACTED_IN o: Movie select o.title",
+            true
+        ),
+        ["E215"]
+    );
+}
+
+#[test]
 fn python_spellings() {
     let python = ok("each xs in [[1, 2, 3]] select \
         [x * 2 for x in xs if x > 1] as a, [x for x in xs if x > 1] as b, [x * 2 for x in xs] as c, \

@@ -2549,11 +2549,30 @@ type Signature<'a> = (usize, usize, Vec<(&'a str, &'a str)>);
 /// What one item of a list is, where that is known: the relationships of a
 /// variable-length join are relationships of its types.
 fn item_kind(list: &Expr, scope: &Scope) -> Kind {
+    // What cannot be told apart from a list of nodes is allowed to be one:
+    // `each m in ring` then `join m PLACED o`. A node of no known label
+    // has no checks on its properties, so nothing is claimed about it.
+    let maybe_node = Kind::Node(Vec::new());
     match &list.kind {
         ExprKind::Var(name) => match scope.get(name) {
             Some(Kind::Rels(types)) => Kind::Rel(types.clone()),
-            _ => Kind::Value,
+            _ => maybe_node,
         },
+        ExprKind::Call { name, .. } if name.name == "nodes" => maybe_node,
+        ExprKind::Call { name, .. } if name.name == "relationships" => Kind::Rel(Vec::new()),
+        ExprKind::Param(_)
+        | ExprKind::Prop(..)
+        | ExprKind::Index(..)
+        | ExprKind::Slice(..)
+        | ExprKind::Binary(BinOp::Add, ..) => maybe_node,
+        ExprKind::List(items)
+            if !items.is_empty()
+                && items.iter().all(|item| {
+                    matches!(&item.kind, ExprKind::Var(v) if matches!(scope.get(v), Some(Kind::Node(_))))
+                }) =>
+        {
+            maybe_node
+        }
         _ => Kind::Value,
     }
 }
