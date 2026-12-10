@@ -1,5 +1,5 @@
 # Everyone, with how many films they directed (zero included).
-find p: Person
-optional hop p DIRECTED m
-return p.name, count(m) as directed
-sort directed desc, p.name
+from p: Person
+left join p DIRECTED m
+select p.name, count(m) as directed
+order by directed desc, p.name

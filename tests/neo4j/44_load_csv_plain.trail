@@ -1,2 +1,2 @@
 load csv "file:///pairs.csv" as row without headers separator ";"
-return row[0] as k, toInteger(row[1]) as v
+select row[0] as k, toInteger(row[1]) as v

@@ -1,4 +1,4 @@
-find a: Customer {name: "Ana"}
-hop a REFERRED*1..3 b
-return distinct b.name
-sort b.name
+from a: Customer {name: "Ana"}
+join a REFERRED*1..3 b
+select distinct b.name
+order by b.name

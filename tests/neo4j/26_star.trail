@@ -1,5 +1,6 @@
-find p: Person where p.name = "Ron Howard"
-hop p DIRECTED m
-keep *, m.released - p.born as age
-keep p.name as director, m.title as title, age
-return *
+from p: Person
+where p.name = "Ron Howard"
+join p DIRECTED m
+select *, m.released - p.born as age
+select p.name as director, m.title as title, age
+select *

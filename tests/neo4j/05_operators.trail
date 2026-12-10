@@ -1,5 +1,5 @@
-find p: Person
+from p: Person
 where p.name starts with "R" or p.name ends with "Ryan" or p.name contains "Bacon"
 where p.born not in [1951] and p.born is not null and not p.name matches ".*x.*"
-return p.name, 2000 - p.born as age_in_2000, (p.born + 1) * 2 % 7 as n
-sort age_in_2000 desc
+select p.name, 2000 - p.born as age_in_2000, (p.born + 1) * 2 % 7 as n
+order by age_in_2000 desc

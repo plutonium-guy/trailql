@@ -1,7 +1,7 @@
 # Pairs who acted in the same movie and where one follows the other.
-find a: Person
-hop a ACTED_IN m
-hop m ACTED_IN b: Person
-hop a out FOLLOWS b
-return a.name, b.name, m.title
-sort a.name, m.title
+from a: Person
+join a ACTED_IN m
+join m ACTED_IN b: Person
+join a out FOLLOWS b
+select a.name, b.name, m.title
+order by a.name, m.title

@@ -1,4 +1,4 @@
-find p: Person
-where not exists(hop p any FOLLOWS _)
-return p.name
-sort p.name
+from p: Person
+where not exists(join p any FOLLOWS _)
+select p.name
+order by p.name

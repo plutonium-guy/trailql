@@ -1,6 +1,6 @@
-find c: Customer
-hop c WROTE r
-hop r ABOUT p
-where not exists(hop c PLACED o {status: "delivered"} hop o CONTAINS p)
-return c.name, p.name
-sort c.name, p.name
+from c: Customer
+join c WROTE r
+join r ABOUT p
+where not exists(join c PLACED o {status: "delivered"} join o CONTAINS p)
+select c.name, p.name
+order by c.name, p.name

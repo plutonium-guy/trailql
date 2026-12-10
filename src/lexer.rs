@@ -51,6 +51,13 @@ pub enum Kw {
     Remove,
     Delete,
     Detach,
+    From,
+    Join,
+    Select,
+    Having,
+    Offset,
+    Like,
+    Between,
 }
 
 /// Every reserved word. Keywords are lowercase only, so `CONTAINS` or `IN`
@@ -103,6 +110,13 @@ pub const KEYWORDS: &[(&str, Kw)] = &[
     ("remove", Kw::Remove),
     ("delete", Kw::Delete),
     ("detach", Kw::Detach),
+    ("from", Kw::From),
+    ("join", Kw::Join),
+    ("select", Kw::Select),
+    ("having", Kw::Having),
+    ("offset", Kw::Offset),
+    ("like", Kw::Like),
+    ("between", Kw::Between),
 ];
 
 #[derive(Debug, Clone, PartialEq)]

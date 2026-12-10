@@ -1,3 +1,7 @@
-find p: Person where p.born < 1950 return p.name as name
+from p: Person
+where p.born < 1950
+select p.name as name
 union
-find m: Movie where m.released > 1999 return m.title as name
+from m: Movie
+where m.released > 1999
+select m.title as name

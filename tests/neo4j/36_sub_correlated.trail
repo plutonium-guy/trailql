@@ -1,9 +1,9 @@
 # A nested query run once per person; its result filters the outer rows.
-find p: Person
+from p: Person
 sub (
-  hop p ACTED_IN m
-  return count(m) as roles
+  join p ACTED_IN m
+  select count(m) as roles
 )
 where roles > 1
-return p.name, roles
-sort p.name
+select p.name, roles
+order by p.name

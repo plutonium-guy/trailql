@@ -1,9 +1,9 @@
-# Directors who worked with $actor at least twice. Second hop direction is inferred (in).
-find p: Person
+# Directors who worked with $actor at least twice. The second join's direction is inferred (in).
+from p: Person
 where p.name = $actor
-hop p ACTED_IN m: Movie
-hop m DIRECTED d: Person
-keep d, count(m) as films
+join p ACTED_IN m: Movie
+join m DIRECTED d: Person
+select d, count(m) as films
 where films >= 2
-return d.name, films
-sort films desc, d.name
+select d.name, films
+order by films desc, d.name

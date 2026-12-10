@@ -1,0 +1,5 @@
+# The whole chain is optional: customers without such an order still appear.
+from c: Customer
+left join c PLACED o CONTAINS p: Product {name: "Laptop"}
+select c.name, count(o) as laptop_orders
+order by c.name

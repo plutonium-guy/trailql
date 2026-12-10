@@ -193,15 +193,36 @@ fn keep_resets_scope() {
 }
 
 #[test]
-fn keep_values_need_names() {
-    let src = "find p: Person keep p.name return 1";
-    assert_eq!(codes(src, true), ["E213"]);
+fn step_columns_are_named_after_what_was_written() {
+    // An unnamed value in a step is a column; writing it again refers to it.
+    assert_eq!(
+        ok(
+            "from p: Person join p ACTED_IN m select p.name, count(m) as n where n > 1 \
+            select p.name, n order by p.name"
+        ),
+        "MATCH (p:Person)\nMATCH (p)-[:ACTED_IN]->(m)\nWITH p.name AS `p.name`, count(m) AS n\n\
+         WHERE n > 1\nRETURN `p.name`, n\nORDER BY `p.name`"
+    );
+    // Only what the step selected exists after it.
+    assert_eq!(
+        codes("from p: Person select p.name select p.born", true),
+        ["E201"]
+    );
+    assert!(hint("find p: Person keep p.name return name").contains("`p.name`"));
+    // Inside a `sub`, the columns it hands back still need names.
+    assert_eq!(
+        codes(
+            "from p: Person sub ( join p ACTED_IN m select count(m) ) select p",
+            true
+        ),
+        ["E213"]
+    );
 }
 
 #[test]
 fn clause_order_is_enforced() {
     assert_eq!(
-        codes("find p: Person return p where p.born > 1", true),
+        codes("find p: Person return p find q: Person", true),
         ["E210"]
     );
     assert_eq!(
@@ -281,15 +302,15 @@ fn strings_are_escaped() {
 
 #[test]
 fn cypher_habits_get_pointed_hints() {
-    assert!(hint("MATCH (p:Person) RETURN p").contains("find x: Label"));
+    assert!(hint("MATCH (p:Person) RETURN p").contains("from x: Label"));
     assert!(hint("find p: Person hop p -[:ACTED_IN]-> m return m").contains("no arrow patterns"));
-    assert!(hint("find (p:Person) return p").contains("find x: Label"));
+    assert!(hint("find (p:Person) return p").contains("from x: Label"));
     assert!(hint("FIND p: Person return p").contains("lowercase"));
     assert!(hint("find p: Person CREATE (q) return p").contains("write `create`"));
     assert!(hint("find p: Person:Actor return p").contains("`&`"));
     assert!(hint("UNWIND [1] AS x return x").contains("each x in list"));
     assert!(hint("find p: Person where exists(p.name) return p").contains("is not null"));
-    assert!(hint("find p: Person with p return p").contains("keep"));
+    assert!(hint("find p: Person with p return p").contains("select"));
 }
 
 #[test]
@@ -660,7 +681,15 @@ fn link_direction_is_checked_not_inferred() {
         ["E209"]
     );
     assert!(hint_all("find p: Person find m: Movie link p out ACTED_IN m").contains("swap"));
-    assert!(hint_all("find p: Person link p ACTED_IN m: Movie").contains("create"));
+    // An end written with a label is created along with the relationship.
+    assert_eq!(
+        ok_all("find p: Person link p ACTED_IN m: Movie {title: 'x'}"),
+        "MATCH (p:Person)\nCREATE (p)-[:ACTED_IN]->(m:Movie {title: \"x\"})"
+    );
+    assert_eq!(
+        codes_all("find p: Person find m: Movie link p ACTED_IN m: Movie"),
+        ["E202"]
+    );
 }
 
 #[test]
@@ -1044,7 +1073,7 @@ fn hop_may_bind_its_start() {
         codes("find m: Movie hop d DIRECTED x return d", true),
         ["E201", "E201"]
     );
-    assert!(hint("find m: Movie hop a ACTED_IN m: Person return a").contains("hop a: Person"));
+    assert!(hint("find m: Movie hop a ACTED_IN m: Person return a").contains("join a: Person"));
 }
 
 #[test]
@@ -1072,13 +1101,234 @@ fn sort_and_limit_may_come_before_return() {
 #[test]
 fn relationship_property_on_a_node_gets_a_pointed_hint() {
     assert!(
-        hint("find p: Person hop p ACTED_IN m return m.roles").contains("hop a ACTED_IN as r b")
+        hint("find p: Person hop p ACTED_IN m return m.roles").contains("join a ACTED_IN b as r")
     );
-    assert!(hint("find p: Person keep p.name return name").contains("as name"));
 }
 
 #[test]
 fn bare_property_name_gets_a_pointed_hint() {
     assert!(hint("find p: Person return born").contains("`p.born`"));
-    assert!(hint("find p: Person hop p ACTED_IN m return roles").contains("as r b"));
+    assert!(hint("find p: Person hop p ACTED_IN m return roles").contains("b as r"));
+}
+
+// ---- 0.5: SQL-shaped clauses, chains, repeats ----
+
+#[test]
+fn sql_words_are_the_same_clauses() {
+    let sql = ok(
+        "from p: Person join p ACTED_IN m: Movie where m.released > 2000 \
+         select p.name, count(m) as n order by n desc limit 5 offset 10",
+    );
+    let old = ok(
+        "find p: Person hop p ACTED_IN m: Movie where m.released > 2000 \
+         return p.name, count(m) as n sort n desc skip 10 limit 5",
+    );
+    assert_eq!(sql, old);
+    assert!(sql.ends_with("ORDER BY n DESC\nSKIP 10\nLIMIT 5"));
+}
+
+#[test]
+fn select_first_is_read_as_sql() {
+    assert_eq!(
+        ok(
+            "select p.name, m.title from p: Person join p ACTED_IN m where m.released > 2000 order by p.name"
+        ),
+        "MATCH (p:Person)\nMATCH (p)-[:ACTED_IN]->(m)\nWHERE m.released > 2000\nRETURN p.name, m.title\nORDER BY p.name"
+    );
+}
+
+#[test]
+fn a_select_that_is_not_last_is_a_step() {
+    assert_eq!(
+        ok("from p: Person join p ACTED_IN m select p, count(m) as n where n > 1 select p.name, n"),
+        "MATCH (p:Person)\nMATCH (p)-[:ACTED_IN]->(m)\nWITH p, count(m) AS n\nWHERE n > 1\nRETURN p.name, n"
+    );
+}
+
+#[test]
+fn having_filters_the_result() {
+    let want = "MATCH (p:Person)\nMATCH (p)-[:ACTED_IN]->(m)\n\
+                WITH p.name AS `p.name`, count(m) AS n\nWHERE n > 1\nRETURN `p.name`, n\nORDER BY `p.name`";
+    assert_eq!(
+        ok(
+            "from p: Person join p ACTED_IN m select p.name, count(m) as n having n > 1 order by p.name"
+        ),
+        want
+    );
+    // A `where` after the final select means the same.
+    assert_eq!(
+        ok(
+            "from p: Person join p ACTED_IN m select p.name, count(m) as n where n > 1 order by p.name"
+        ),
+        want
+    );
+    // An aggregate that is not selected is computed alongside.
+    assert_eq!(
+        ok("from p: Person join p ACTED_IN m select p.name having count(m) > 1"),
+        "MATCH (p:Person)\nMATCH (p)-[:ACTED_IN]->(m)\n\
+         WITH p.name AS `p.name`, count(m) AS _having1\nWHERE _having1 > 1\nRETURN `p.name`"
+    );
+    assert_eq!(
+        codes("from p: Person having p.born > 1 select p", true),
+        ["E210"]
+    );
+}
+
+#[test]
+fn group_by_must_say_what_select_does() {
+    let base = "from p: Person join p ACTED_IN m select p.name, count(m) as n";
+    assert_eq!(ok(&format!("{base} group by p.name")), ok(base));
+    // Grouping by the node is not what `select p.name` does: two people
+    // with one name would be merged.
+    assert_eq!(codes(&format!("{base} group by p"), true), ["E224", "E224"]);
+    assert_eq!(
+        codes("from p: Person group by p.name select p.name", true),
+        ["E210"]
+    );
+    assert_eq!(
+        ok("from p: Person select p.name as who, count(*) as n group by who"),
+        "MATCH (p:Person)\nRETURN p.name AS who, count(*) AS n"
+    );
+}
+
+#[test]
+fn sql_operators() {
+    let cypher = ok(
+        "from p: Person where p.name like 'T%' and p.name like '%s' and p.name like '%an%' \
+         and p.name like 'Tom' and p.name not like 'a_c%' and p.born between 1950 and 1960 \
+         and p.born in (1951, 1952) and p.born not in (1953) and p.born <> 1 select p",
+    );
+    assert!(cypher.contains(
+        "WHERE p.name STARTS WITH \"T\" AND p.name ENDS WITH \"s\" AND p.name CONTAINS \"an\" \
+         AND p.name = \"Tom\" AND NOT p.name =~ \"a.c.*\" AND (p.born >= 1950 AND p.born <= 1960) \
+         AND p.born IN [1951, 1952] AND NOT p.born IN [1953] AND p.born <> 1"
+    ));
+    assert_eq!(
+        codes("from p: Person where p.name like p.name select p", true),
+        ["E101"]
+    );
+}
+
+#[test]
+fn chained_joins_are_one_pattern() {
+    assert_eq!(
+        ok(
+            "from p: Person {name: 'x'} join p ACTED_IN m DIRECTED d as r path w select d.name, r, length(w)"
+        ),
+        "MATCH (p:Person {name: \"x\"})\nMATCH w = (p)-[:ACTED_IN]->(m)<-[r:DIRECTED]-(d)\nRETURN d.name, r, length(w)"
+    );
+    // An anonymous node in the middle.
+    assert_eq!(
+        ok("from p: Person join p ACTED_IN _ IN_GENRE g select distinct g.name"),
+        "MATCH (p:Person)\nMATCH (p)-[:ACTED_IN]->()-[:IN_GENRE]->(g)\nRETURN DISTINCT g.name"
+    );
+    // The schema still checks every step.
+    assert_eq!(
+        codes(
+            "from p: Person join p ACTED_IN m ACTED_IN g: Genre select g",
+            true
+        ),
+        ["E209"]
+    );
+    assert_eq!(
+        codes(
+            "from p: Person shortest join p any FOLLOWS q FOLLOWS r select r",
+            true
+        ),
+        ["E101"]
+    );
+}
+
+#[test]
+fn left_join_keeps_the_row() {
+    assert_eq!(
+        ok("from p: Person left join p ACTED_IN m IN_GENRE g select p.name, g.name"),
+        "MATCH (p:Person)\nOPTIONAL MATCH (p)-[:ACTED_IN]->(m)-[:IN_GENRE]->(g)\nRETURN p.name, g.name"
+    );
+    assert_eq!(
+        ok("from p: Person left join g: Genre {name: 'x'} select p.name, g.name"),
+        "MATCH (p:Person)\nOPTIONAL MATCH (g:Genre {name: \"x\"})\nRETURN p.name, g.name"
+    );
+    // `left` is still an ordinary function name.
+    assert!(ok("from p: Person select left(p.name, 2)").contains("left(p.name, 2)"));
+}
+
+#[test]
+fn label_alternatives() {
+    assert_eq!(
+        ok("from n: Person | Movie select count(n)"),
+        "MATCH (n:Person|Movie)\nRETURN count(n)"
+    );
+    assert_eq!(codes("from n: Person | Nope select n", true), ["E203"]);
+    assert_eq!(
+        codes("from n: Person | Movie & Actor select n", true),
+        ["E101"]
+    );
+}
+
+#[test]
+fn repeat_is_a_quantified_pattern() {
+    assert_eq!(
+        ok("from a: Person {name: 'x'} \
+            repeat a to b: Person *1..3 ( join x FOLLOWS y where y.born >= x.born ) path p \
+            select b.name, length(p), size(x)"),
+        "MATCH (a:Person {name: \"x\"})\n\
+         MATCH p = (a) ((x)-[:FOLLOWS]->(y) WHERE y.born >= x.born){1,3} (b:Person)\n\
+         RETURN b.name, length(p), size(x)"
+    );
+    assert_eq!(
+        ok("repeat a: Person to b * ( join x ACTED_IN m in ACTED_IN y ) select b"),
+        "MATCH (a:Person) ((x)-[:ACTED_IN]->(m)<-[:ACTED_IN]-(y))+ (b)\nRETURN b"
+    );
+    assert_eq!(
+        codes(
+            "from a: Person repeat a to b *1..2 ( from x: Person ) select b",
+            true
+        ),
+        ["E101"]
+    );
+    assert_eq!(
+        codes(
+            "from a: Person repeat a to b *1..2 ( join a FOLLOWS y ) select b",
+            true
+        ),
+        ["E202"]
+    );
+}
+
+#[test]
+fn formatting_gives_one_spelling() {
+    let old = "find p: Person optional hop p ACTED_IN as r m keep p, count(m) as n where n != 1 \
+               return p.name, n sort n desc skip 1 limit 2";
+    let new = "from p: Person\nleft join p ACTED_IN m as r\nselect p, count(m) as n\nwhere n <> 1\n\
+               select p.name, n\norder by n desc\noffset 1\nlimit 2";
+    assert_eq!(trailql::format(old).unwrap(), new);
+    assert_eq!(trailql::format(new).unwrap(), new);
+    assert_eq!(
+        trailql::format(
+            "select p.name from p: Person where p.name like 'A%' group by p.name limit 3 offset 1"
+        )
+        .unwrap(),
+        "from p: Person\nwhere p.name starts with \"A\"\nselect p.name\noffset 1\nlimit 3"
+    );
+}
+
+#[test]
+fn a_selected_column_may_be_named_bare() {
+    assert_eq!(
+        ok("from p: Person select p.name, p.born order by born desc, name"),
+        "MATCH (p:Person)\nRETURN p.name, p.born\nORDER BY p.born DESC, p.name"
+    );
+    // A variable of that name wins, and two candidates are not guessed at.
+    assert_eq!(
+        ok("from p: Person join p ACTED_IN m select m.title, m.released as born order by born"),
+        "MATCH (p:Person)\nMATCH (p)-[:ACTED_IN]->(m)\nRETURN m.title, m.released AS born\nORDER BY born"
+    );
+    assert_eq!(
+        codes(
+            "from p: Person join p FOLLOWS q select p.name, q.name order by name",
+            true
+        ),
+        ["E201"]
+    );
 }

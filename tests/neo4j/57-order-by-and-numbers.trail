@@ -1,4 +1,4 @@
-find m: Movie
-where m.released > 1.99e3 and m.released < 0x7D0
-return m.title
+from m: Movie
+where m.released > 1.99e3 and m.released < 2000
+select m.title
 order by m.released desc

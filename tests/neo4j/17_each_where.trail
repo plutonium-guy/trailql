@@ -1,4 +1,4 @@
 # `where` straight after `each` (Cypher needs a WITH in between).
 each x in [1, 2, 3, 4, 5]
 where x % 2 = 1
-return collect(x) as odd, sum(x ^ 2) as squares
+select collect(x) as odd, sum(x ^ 2) as squares

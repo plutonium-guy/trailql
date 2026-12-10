@@ -23,9 +23,33 @@ fn parts(list: &[Part], depth: usize) -> Vec<String> {
 
 fn clauses(list: &[Clause], depth: usize) -> Vec<String> {
     let pad = "  ".repeat(depth);
-    let mut lines = Vec::new();
+    let mut lines: Vec<String> = Vec::new();
     for c in list {
         match c {
+            // A further step of the `join` on the line above.
+            Clause::Hop(h) if h.chain && !lines.is_empty() => {
+                let line = lines.last_mut().expect("a chained join follows a join");
+                // The path's name closes the whole chain.
+                let path = line.rfind(" path ").map(|at| line.split_off(at));
+                line.push_str(&step(h));
+                line.push_str(&path.unwrap_or_default());
+            }
+            Clause::Repeat(r) => {
+                lines.push(format!(
+                    "{pad}{}repeat {} to {} {} (",
+                    if r.optional { "left " } else { "" },
+                    node_spec(&r.from),
+                    node_spec(&r.to),
+                    range(r.range)
+                ));
+                lines.extend(clauses(&r.body, depth + 1));
+                lines.push(match &r.path {
+                    Some(path) => format!("{pad}) path {}", name(&path.name)),
+                    None => format!("{pad})"),
+                });
+            }
+            // Says nothing the `select` above it does not.
+            Clause::GroupBy { .. } => {}
             Clause::Sub(sub) => {
                 lines.push(format!("{pad}sub ("));
                 lines.extend(parts(&sub.parts, depth + 1));
@@ -67,15 +91,19 @@ fn clauses(list: &[Clause], depth: usize) -> Vec<String> {
 fn clause(c: &Clause) -> String {
     match c {
         Clause::Find(f) => format!(
-            "{}find {}{}",
-            if f.optional { "optional " } else { "" },
+            "{} {}{}",
+            if f.optional { "left join" } else { "from" },
             name(&f.var.name),
-            with_props(labels(&f.labels), &f.props)
+            with_props(labels_of(&f.labels, f.any_label), &f.props)
         ),
         Clause::Hop(h) => hop(h),
         Clause::Where { expr: e, .. } => format!("where {}", expr(e, 0)),
-        Clause::Keep(p) => format!("keep {}", projection(p)),
-        Clause::Return(p) => format!("return {}", projection(p)),
+        Clause::Keep(p) | Clause::Return(p) => format!("select {}", projection(p)),
+        Clause::Having { expr: e, .. } => format!("having {}", expr(e, 0)),
+        Clause::GroupBy { exprs, .. } => {
+            let keys: Vec<String> = exprs.iter().map(|e| expr(e, 0)).collect();
+            format!("group by {}", keys.join(", "))
+        }
         Clause::Sort { keys, .. } => {
             let keys: Vec<String> = keys
                 .iter()
@@ -92,9 +120,9 @@ fn clause(c: &Clause) -> String {
                     text
                 })
                 .collect();
-            format!("sort {}", keys.join(", "))
+            format!("order by {}", keys.join(", "))
         }
-        Clause::Skip { expr: e, .. } => format!("skip {}", expr(e, 0)),
+        Clause::Skip { expr: e, .. } => format!("offset {}", expr(e, 0)),
         Clause::Limit { expr: e, .. } => format!("limit {}", expr(e, 0)),
         Clause::Each { var, list, .. } => {
             format!("each {} in {}", name(&var.name), expr(list, 0))
@@ -153,7 +181,7 @@ fn clause(c: &Clause) -> String {
         Clause::Admin(a) => admin(a),
         // Multi-line clauses are laid out by `clauses`; inline (inside an
         // expression) they are flattened onto one line.
-        Clause::Sub(_) | Clause::Foreach(_) | Clause::Merge(_) => {
+        Clause::Sub(_) | Clause::Foreach(_) | Clause::Merge(_) | Clause::Repeat(_) => {
             let lines = clauses(std::slice::from_ref(c), 0);
             let flat: Vec<&str> = lines.iter().map(|l| l.trim()).collect();
             flat.join(" ")
@@ -201,7 +229,7 @@ fn admin(a: &Admin) -> String {
 fn hop(h: &Hop) -> String {
     let mut out = String::new();
     if h.optional {
-        out.push_str("optional ");
+        out.push_str("left ");
     }
     match h.shortest {
         Shortest::No => {}
@@ -209,10 +237,20 @@ fn hop(h: &Hop) -> String {
         Shortest::All => out.push_str("all shortest "),
     }
     out.push_str(&format!(
-        "hop {}{} ",
+        "join {}{}",
         name(&h.from.name),
-        with_props(labels(&h.from_labels), &h.from_props)
+        with_props(labels_of(&h.from_labels, h.from_any_label), &h.from_props)
     ));
+    out.push_str(&step(h));
+    if let Some(path) = &h.path {
+        out.push_str(&format!(" path {}", name(&path.name)));
+    }
+    out
+}
+
+/// ` [dir] REL[*range] target [as r]`: one step of a join, after its start.
+fn step(h: &Hop) -> String {
+    let mut out = String::from(" ");
     match h.dir {
         Some(Dir::Out) => out.push_str("out "),
         Some(Dir::In) => out.push_str("in "),
@@ -225,37 +263,48 @@ fn hop(h: &Hop) -> String {
         let types: Vec<String> = h.types.iter().map(|t| name(&t.name)).collect();
         out.push_str(&types.join("|"));
     }
-    if let Some(var) = &h.rel_var {
-        out.push_str(&format!(" as {}", name(&var.name)));
-    }
-    if let Some(range) = h.range {
-        if h.rel_var.is_some() {
-            out.push(' ');
-        }
-        out.push('*');
-        match (range.min, range.max) {
-            (None, None) => {}
-            (Some(lo), Some(hi)) if lo == hi => out.push_str(&lo.to_string()),
-            (lo, hi) => {
-                if let Some(lo) = lo {
-                    out.push_str(&lo.to_string());
-                }
-                out.push_str("..");
-                if let Some(hi) = hi {
-                    out.push_str(&hi.to_string());
-                }
-            }
-        }
+    if let Some(r) = h.range {
+        out.push_str(&range(r));
     }
     match &h.to {
         Some(to) => out.push_str(&format!(" {}", name(&to.name))),
         None => out.push_str(" _"),
     }
-    out.push_str(&with_props(labels(&h.to_labels), &h.to_props));
-    if let Some(path) = &h.path {
-        out.push_str(&format!(" path {}", name(&path.name)));
+    out.push_str(&with_props(
+        labels_of(&h.to_labels, h.to_any_label),
+        &h.to_props,
+    ));
+    if let Some(var) = &h.rel_var {
+        out.push_str(&format!(" as {}", name(&var.name)));
     }
     out
+}
+
+fn range(range: Range) -> String {
+    let mut out = String::from("*");
+    match (range.min, range.max) {
+        (None, None) => {}
+        (Some(lo), Some(hi)) if lo == hi => out.push_str(&lo.to_string()),
+        (lo, hi) => {
+            if let Some(lo) = lo {
+                out.push_str(&lo.to_string());
+            }
+            out.push_str("..");
+            if let Some(hi) = hi {
+                out.push_str(&hi.to_string());
+            }
+        }
+    }
+    out
+}
+
+fn labels_of(list: &[Ident], any: bool) -> String {
+    if any {
+        let names: Vec<String> = list.iter().map(|l| name(&l.name)).collect();
+        format!(": {}", names.join(" | "))
+    } else {
+        labels(list)
+    }
 }
 
 /// Label text followed by an inline `{prop: value}` filter, if any.
@@ -293,13 +342,17 @@ fn node_spec(n: &NodeSpec) -> String {
 }
 
 fn link(l: &Link) -> String {
-    let mut out = format!("{} {}", name(&l.from.name), name(&l.ty.name));
-    if let Some(var) = &l.rel_var {
-        out.push_str(&format!(" as {}", name(&var.name)));
-    }
-    out.push_str(&format!(" {}", name(&l.to.name)));
+    let mut out = format!(
+        "{} {} {}",
+        node_spec(&l.from),
+        name(&l.ty.name),
+        node_spec(&l.to)
+    );
     if !l.props.is_empty() {
         out.push_str(&format!(" {}", map(&l.props)));
+    }
+    if let Some(var) = &l.rel_var {
+        out.push_str(&format!(" as {}", name(&var.name)));
     }
     out
 }
@@ -418,7 +471,7 @@ fn word(op: BinOp) -> &'static str {
         BinOp::Xor => "xor",
         BinOp::And => "and",
         BinOp::Eq => "=",
-        BinOp::Ne => "!=",
+        BinOp::Ne => "<>",
         BinOp::Lt => "<",
         BinOp::Le => "<=",
         BinOp::Gt => ">",
@@ -438,6 +491,11 @@ fn word(op: BinOp) -> &'static str {
 }
 
 /// Render `e`, wrapping it in parentheses when it binds looser than `min`.
+/// An expression as Trail text.
+pub fn expr_text(e: &Expr) -> String {
+    expr(e, 0)
+}
+
 fn expr(e: &Expr, min: u8) -> String {
     let (text, own) = match &e.kind {
         ExprKind::Int(n) | ExprKind::Float(n) => (n.clone(), PREC_ATOM),

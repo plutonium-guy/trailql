@@ -1,7 +1,7 @@
-find c: Customer
+from c: Customer
 sub (
-  optional hop c PLACED o
-  return count(o) as orders
+  left join c PLACED o
+  select count(o) as orders
 )
-return c.name, orders, c {.city, .joined} as info
-sort c.name
+select c.name, orders, c {.city, .joined} as info
+order by c.name

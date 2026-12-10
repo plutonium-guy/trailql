@@ -5,14 +5,20 @@ use crate::ast::*;
 use crate::diag::{Diagnostic, Span};
 use crate::lexer::{KEYWORDS, Kw, Tok, Token, lex};
 
-const CLAUSES: &str = "find, hop, where, keep, return, sort, skip, limit, each, ...";
+const CLAUSES: &str = "from, join, where, select, order by, limit, offset, each, ...";
 
 const NO_ARROWS: &str =
-    "Trail has no arrow patterns; write `hop a REL b`, or `hop a out REL b` / `hop a in REL b`";
+    "Trail has no arrow patterns; write `join a REL b`, or `join a out REL b` / `join a in REL b`";
 
 pub fn parse(src: &str) -> Result<Query, Diagnostic> {
     let toks = lex(src)?;
-    let mut p = Parser { src, toks, pos: 0 };
+    let mut p = Parser {
+        src,
+        toks,
+        pos: 0,
+        selects: Vec::new(),
+        pending: Vec::new(),
+    };
     let parts = p.parts()?;
     if *p.peek() != Tok::Eof {
         return Err(p.unexpected(&format!("a clause ({CLAUSES})")));
@@ -24,6 +30,11 @@ struct Parser<'a> {
     src: &'a str,
     toks: Vec<Token>,
     pos: usize,
+    /// Where each projection written as `select` starts. Whether one is the
+    /// query's result or an intermediate step depends on what follows it.
+    selects: Vec<usize>,
+    /// Further steps of a chained `join`, waiting to follow its first.
+    pending: Vec<Clause>,
 }
 
 type Res<T> = Result<T, Diagnostic>;
@@ -148,18 +159,19 @@ impl Parser<'_> {
         loop {
             let mut clauses = Vec::new();
             while !matches!(self.peek(), Tok::Eof | Tok::RParen | Tok::Kw(Kw::Union)) {
-                clauses.push(self.clause()?);
+                self.clause_into(&mut clauses)?;
             }
+            let clauses = self.arrange(clauses);
             if clauses.is_empty() {
                 let (message, hint) = if parts.is_empty() && *self.peek() != Tok::Kw(Kw::Union) {
                     (
                         "query is empty",
-                        "start with `find x: Label` and end with `return ...`",
+                        "start with `from x: Label` and end with `select ...`",
                     )
                 } else {
                     (
                         "`union` needs a query on both sides",
-                        "write a full query, ending in `return`, before and after `union`",
+                        "write a full query, ending in `select`, before and after `union`",
                     )
                 };
                 return Err(Diagnostic::new("E101", self.span(), message).hint(hint));
@@ -177,10 +189,124 @@ impl Parser<'_> {
         }
     }
 
+    /// Parses one clause; a chained `join` adds one clause per step.
+    fn clause_into(&mut self, out: &mut Vec<Clause>) -> Res<()> {
+        let clause = self.clause()?;
+        out.push(clause);
+        out.append(&mut self.pending);
+        Ok(())
+    }
+
+    /// Settles what the clauses of one query mean where that depends on
+    /// their neighbours.
+    fn arrange(&self, mut list: Vec<Clause>) -> Vec<Clause> {
+        let selects = &self.selects;
+        let is_select =
+            |c: &Clause| matches!(c, Clause::Return(p) if selects.contains(&p.span.start));
+        let is_tail = |c: &Clause| {
+            matches!(
+                c,
+                Clause::GroupBy { .. }
+                    | Clause::Having { .. }
+                    | Clause::Sort { .. }
+                    | Clause::Skip { .. }
+                    | Clause::Limit { .. }
+            )
+        };
+
+        // SQL order, `select ... from ... where ...`: the `select` belongs
+        // after the matching. Read as a pipeline such a query would return
+        // nothing, so there is only one thing it can mean.
+        if list.len() > 1
+            && is_select(&list[0])
+            && matches!(
+                list[1],
+                Clause::Find(_) | Clause::Hop(_) | Clause::Repeat(_)
+            )
+            && !list[1..].iter().any(|c| {
+                c.is_write() || matches!(c, Clause::Keep(_) | Clause::Return(_) | Clause::Sub(_))
+            })
+        {
+            let select = list.remove(0);
+            let at = list.iter().position(is_tail).unwrap_or(list.len());
+            list.insert(at, select);
+        }
+
+        // A `select` is the result when only its own trimmings follow it;
+        // anywhere else it is a step that carries values forward.
+        for i in 0..list.len() {
+            let last = list[i + 1..]
+                .iter()
+                .all(|c| is_tail(c) || matches!(c, Clause::Where { .. }));
+            if is_select(&list[i]) && !last {
+                let Clause::Return(p) = list.remove(i) else {
+                    unreachable!("is_select matched a return");
+                };
+                list.insert(i, Clause::Keep(p));
+            }
+        }
+
+        // A filter on a step is a plain `where`; on the result it is `having`.
+        let mut result: Option<bool> = None;
+        for clause in &mut list {
+            match clause {
+                Clause::Keep(_) => result = Some(false),
+                Clause::Return(_) => result = Some(true),
+                Clause::Having { expr, span } if result == Some(false) => {
+                    *clause = Clause::Where {
+                        expr: expr.clone(),
+                        span: *span,
+                    };
+                }
+                Clause::Where { expr, span } if result == Some(true) => {
+                    *clause = Clause::Having {
+                        expr: expr.clone(),
+                        span: *span,
+                    };
+                }
+                c if is_tail(c) || matches!(c, Clause::Where { .. }) => {}
+                _ => result = None,
+            }
+        }
+
+        // `limit 5 offset 10` is SQL's order; Cypher skips first.
+        for i in 1..list.len() {
+            if matches!(list[i], Clause::Skip { .. }) && matches!(list[i - 1], Clause::Limit { .. })
+            {
+                list.swap(i - 1, i);
+            }
+        }
+        list
+    }
+
+    /// Whether the word here begins a clause, though it is not reserved.
+    fn clause_word(&self) -> bool {
+        let Tok::Ident(word) = self.peek() else {
+            return false;
+        };
+        match word.as_str() {
+            "sub" => *self.nth(1) == Tok::LParen,
+            "load" => self.is_word(1, "csv"),
+            "order" | "group" => self.is_word(1, "by"),
+            "left" => matches!(
+                self.nth(1),
+                Tok::Kw(Kw::Join | Kw::Hop | Kw::From | Kw::Find)
+            ),
+            "all" => *self.nth(1) == Tok::Kw(Kw::Shortest),
+            "repeat" | "foreach" | "drop" | "show" => matches!(self.nth(1), Tok::Ident(_)),
+            _ => false,
+        }
+    }
+
     fn clause(&mut self) -> Res<Clause> {
         let start = self.span();
 
-        let optional = self.eat_kw(Kw::Optional);
+        let optional = if self.is_word(0, "left") && self.clause_word() {
+            self.bump();
+            true
+        } else {
+            self.eat_kw(Kw::Optional)
+        };
         let shortest = if self.is_word(0, "all") && *self.nth(1) == Tok::Kw(Kw::Shortest) {
             self.bump();
             self.bump();
@@ -192,23 +318,43 @@ impl Parser<'_> {
         };
         if optional || shortest != Shortest::No {
             return match self.peek() {
-                Tok::Kw(Kw::Hop) => {
+                Tok::Kw(Kw::Hop | Kw::Join) => {
                     self.bump();
                     self.hop(start, optional, shortest)
                 }
-                Tok::Kw(Kw::Find) if shortest == Shortest::No => {
+                Tok::Kw(Kw::Find | Kw::From) if shortest == Shortest::No => {
                     self.bump();
                     self.find(start, true)
                 }
-                _ if shortest != Shortest::No => Err(self.unexpected("`hop` after `shortest`")),
-                _ => Err(self.unexpected("`find` or `hop` after `optional`")),
+                _ if shortest == Shortest::No && self.is_word(0, "repeat") => {
+                    self.repeat(start, true)
+                }
+                _ if shortest != Shortest::No => Err(self.unexpected("`join` after `shortest`")),
+                _ => Err(self.unexpected("`join` after `left`")),
             };
         }
 
-        // `order by` is so common a habit that it is accepted for `sort`.
         if self.is_word(0, "order") && self.is_word(1, "by") {
             self.toks[self.pos + 1].tok = Tok::Kw(Kw::Sort);
             self.pos += 1;
+        }
+        if self.is_word(0, "group") && self.is_word(1, "by") {
+            self.bump();
+            self.bump();
+            let mut exprs = Vec::new();
+            loop {
+                exprs.push(self.expr()?);
+                if !self.eat(&Tok::Comma) {
+                    break;
+                }
+            }
+            return Ok(Clause::GroupBy {
+                exprs,
+                span: start.to(self.prev_span()),
+            });
+        }
+        if self.is_word(0, "repeat") && self.clause_word() {
+            return self.repeat(start, false);
         }
 
         // Clause words that are not reserved: recognised by what follows.
@@ -232,13 +378,24 @@ impl Parser<'_> {
             return Err(err.maybe_hint(clause_hint(self.peek())));
         };
         match kw {
-            Kw::Find => {
+            Kw::Find | Kw::From => {
                 self.bump();
                 self.find(start, false)
             }
-            Kw::Hop => {
+            Kw::Hop | Kw::Join => {
                 self.bump();
                 self.hop(start, false, Shortest::No)
+            }
+            Kw::Select => {
+                self.bump();
+                self.selects.push(start.start);
+                Ok(Clause::Return(self.projection(start)?))
+            }
+            Kw::Having => {
+                self.bump();
+                let expr = self.expr()?;
+                let span = start.to(expr.span);
+                Ok(Clause::Having { expr, span })
             }
             Kw::Where => {
                 self.bump();
@@ -290,7 +447,7 @@ impl Parser<'_> {
                     span: start.to(self.prev_span()),
                 })
             }
-            Kw::Skip => {
+            Kw::Skip | Kw::Offset => {
                 self.bump();
                 let expr = self.expr()?;
                 let span = start.to(expr.span);
@@ -408,80 +565,234 @@ impl Parser<'_> {
         Ok(labels)
     }
 
+    /// `: A & B` (all of them), `: A | B` (any of them), or nothing.
+    fn labels_expr(&mut self) -> Res<(Vec<Ident>, bool)> {
+        if *self.peek() != Tok::Colon || *self.nth(2) != Tok::Pipe {
+            return Ok((self.labels()?, false));
+        }
+        self.bump();
+        let mut labels = vec![self.ident("a label")?];
+        while self.eat(&Tok::Pipe) {
+            labels.push(self.ident("a label")?);
+        }
+        if *self.peek() == Tok::Amp {
+            return Err(self
+                .unexpected("the end of the labels")
+                .hint("`&` and `|` cannot be mixed on one node; test the rest in `where`, e.g. `where n is Admin`"));
+        }
+        Ok((labels, true))
+    }
+
     fn find(&mut self, start: Span, optional: bool) -> Res<Clause> {
         if *self.peek() == Tok::LParen {
             return Err(self
                 .unexpected("a variable name")
-                .hint("Trail has no `(x:Label)` patterns; write `find x: Label`"));
+                .hint("Trail has no `(x:Label)` patterns; write `from x: Label`"));
         }
         let var = self.ident("a variable name")?;
-        let labels = self.labels()?;
+        let (labels, any_label) = self.labels_expr()?;
         let props = self.props()?;
         Ok(Clause::Find(Find {
             optional,
             var,
             labels,
+            any_label,
             props,
             span: start.to(self.prev_span()),
         }))
     }
 
+    /// Whether a relationship step starts here, rather than the next clause.
+    fn starts_step(&self, first: bool) -> bool {
+        match self.peek() {
+            Tok::Kw(Kw::Out | Kw::In | Kw::Any) => true,
+            Tok::Ident(word) => {
+                !self.clause_word() && !(word == "path" && matches!(self.nth(1), Tok::Ident(_)))
+            }
+            // Cypher arrows: taken as a step so that the error can say so.
+            Tok::Minus | Tok::Lt | Tok::LBracket => true,
+            Tok::Gt | Tok::LParen => first,
+            _ => false,
+        }
+    }
+
+    /// `join a REL b`, a chain `join a REL b REL c`, or a bare node
+    /// `join b: Label`, which is `from b: Label`.
     fn hop(&mut self, start: Span, optional: bool, shortest: Shortest) -> Res<Clause> {
         if *self.peek() == Tok::LParen {
             return Err(self.unexpected("a variable name").hint(NO_ARROWS));
         }
-        let from = self.ident("the variable to hop from")?;
-        let from_labels = self.labels()?;
-        let from_props = self.props()?;
+        let mut from = self.ident("the variable to join from")?;
+        let (mut from_labels, mut from_any_label) = self.labels_expr()?;
+        let mut from_props = self.props()?;
 
-        let dir = match self.peek() {
-            Tok::Kw(Kw::Out) => Some(Dir::Out),
-            Tok::Kw(Kw::In) => Some(Dir::In),
-            Tok::Kw(Kw::Any) => Some(Dir::Any),
-            _ => None,
-        };
-        if dir.is_some() {
-            self.bump();
+        // A node on its own: `join g: Genre`. It has to say which nodes.
+        let described = !from_labels.is_empty() || !from_props.is_empty();
+        if described && !self.starts_step(true) && shortest == Shortest::No {
+            return Ok(Clause::Find(Find {
+                optional,
+                var: from,
+                labels: from_labels,
+                any_label: from_any_label,
+                props: from_props,
+                span: start.to(self.prev_span()),
+            }));
         }
 
-        if matches!(
-            self.peek(),
-            Tok::Minus | Tok::Lt | Tok::Gt | Tok::LBracket | Tok::LParen
-        ) {
-            return Err(self.unexpected("a relationship type").hint(NO_ARROWS));
-        }
-        let mut types = vec![self.ident("a relationship type")?];
-        while self.eat(&Tok::Pipe) {
-            types.push(self.ident("a relationship type")?);
-        }
-
-        let rel_var = if self.eat_kw(Kw::As) {
-            Some(self.ident("a name for the relationship")?)
-        } else {
-            None
-        };
-
-        let range = if self.eat(&Tok::Star) {
-            Some(self.range()?)
-        } else {
-            None
-        };
-
-        if matches!(self.peek(), Tok::Minus | Tok::Gt | Tok::LParen) {
-            return Err(self.unexpected("the variable to hop to").hint(NO_ARROWS));
-        }
-        let to = self.optional_name("the variable to hop to (or `_` for none)")?;
-        let to_labels = self.labels()?;
-        let to_props = self.props()?;
-        // `hop o CONTAINS p as line`: the relationship's name is also
-        // accepted at the end, where people tend to put it.
-        let rel_var = match rel_var {
-            None if *self.peek() == Tok::Kw(Kw::As) => {
+        let mut steps: Vec<Hop> = Vec::new();
+        loop {
+            let step_start = if steps.is_empty() { start } else { self.span() };
+            let dir = match self.peek() {
+                Tok::Kw(Kw::Out) => Some(Dir::Out),
+                Tok::Kw(Kw::In) => Some(Dir::In),
+                Tok::Kw(Kw::Any) => Some(Dir::Any),
+                _ => None,
+            };
+            if dir.is_some() {
                 self.bump();
-                Some(self.ident("a name for the relationship")?)
             }
-            other => other,
-        };
+
+            if matches!(
+                self.peek(),
+                Tok::Minus | Tok::Lt | Tok::Gt | Tok::LBracket | Tok::LParen
+            ) {
+                return Err(self.unexpected("a relationship type").hint(NO_ARROWS));
+            }
+            let mut types = vec![self.ident("a relationship type")?];
+            while self.eat(&Tok::Pipe) {
+                types.push(self.ident("a relationship type")?);
+            }
+
+            let rel_var = if self.eat_kw(Kw::As) {
+                Some(self.ident("a name for the relationship")?)
+            } else {
+                None
+            };
+
+            let range = if self.eat(&Tok::Star) {
+                Some(self.range()?)
+            } else {
+                None
+            };
+
+            if matches!(self.peek(), Tok::Minus | Tok::Gt | Tok::LParen) {
+                return Err(self.unexpected("the variable to join to").hint(NO_ARROWS));
+            }
+            let to = self.optional_name("the variable to join to (or `_` for none)")?;
+            let (to_labels, to_any_label) = self.labels_expr()?;
+            let to_props = self.props()?;
+            // `join o CONTAINS p as line`: the relationship's name goes at
+            // the end; straight after the type is accepted too.
+            let rel_var = match rel_var {
+                None if *self.peek() == Tok::Kw(Kw::As) => {
+                    self.bump();
+                    Some(self.ident("a name for the relationship")?)
+                }
+                other => other,
+            };
+
+            // The next step, if any, starts where this one ended.
+            let next_from = to.clone().unwrap_or(Ident {
+                name: "_".to_string(),
+                span: self.prev_span(),
+            });
+            steps.push(Hop {
+                optional,
+                shortest,
+                from: std::mem::replace(&mut from, next_from),
+                from_labels: std::mem::take(&mut from_labels),
+                from_any_label: std::mem::take(&mut from_any_label),
+                from_props: std::mem::take(&mut from_props),
+                chain: !steps.is_empty(),
+                dir,
+                types,
+                rel_var,
+                range,
+                to,
+                to_labels,
+                to_any_label,
+                to_props,
+                path: None,
+                span: step_start.to(self.prev_span()),
+            });
+            if !self.starts_step(false) {
+                break;
+            }
+            if shortest != Shortest::No {
+                return Err(self
+                    .unexpected("the next clause")
+                    .hint("a shortest path is one step: `shortest join a REL b`; give it a length with `*1..5`"));
+            }
+        }
+
+        if self.is_word(0, "path") && matches!(self.nth(1), Tok::Ident(_)) {
+            self.bump();
+            steps[0].path = Some(self.ident("a name for the path")?);
+        }
+
+        let mut steps = steps.into_iter();
+        let first = steps.next().expect("a join has at least one step");
+        self.pending.extend(steps.map(Clause::Hop));
+        Ok(Clause::Hop(first))
+    }
+
+    /// `repeat a to b *1..3 ( join x KNOWS y where ... ) [path p]`
+    fn repeat(&mut self, start: Span, optional: bool) -> Res<Clause> {
+        self.bump();
+        let from = self.node_spec(self.span())?;
+        if !self.eat_word("to") {
+            return Err(self
+                .unexpected("`to`")
+                .hint("write `repeat a to b *1..3 ( join x REL y )`"));
+        }
+        let to = self.node_spec(self.span())?;
+        self.expect(Tok::Star, "`*` and how many times, e.g. `*1..3`")?;
+        let range = self.range()?;
+        self.expect(Tok::LParen, "`(` and the pattern to repeat")?;
+        let mut body = Vec::new();
+        while !matches!(self.peek(), Tok::RParen | Tok::Eof) {
+            self.clause_into(&mut body)?;
+        }
+        self.expect(Tok::RParen, "`)` to close `repeat`")?;
+
+        // The joins form one chain; a `where` may close it.
+        let mut end: Option<Option<String>> = None;
+        let mut filtered = false;
+        for clause in &mut body {
+            let bad = match clause {
+                Clause::Hop(h) if !filtered && !h.optional && h.shortest == Shortest::No => {
+                    let follows = match &end {
+                        None => true,
+                        Some(to) => h.chain || to.as_ref() == Some(&h.from.name),
+                    };
+                    if end.is_some() {
+                        h.chain = true;
+                    }
+                    end = Some(h.to.as_ref().map(|t| t.name.clone()));
+                    !follows
+                }
+                Clause::Where { .. } if end.is_some() && !filtered => {
+                    filtered = true;
+                    false
+                }
+                _ => true,
+            };
+            if bad {
+                return Err(Diagnostic::new(
+                    "E101",
+                    clause.span(),
+                    "inside `repeat` go `join` clauses that form one chain, then at most one `where`",
+                )
+                .hint("each `join` starts at the node the one before it ended at"));
+            }
+        }
+        if end.is_none() {
+            return Err(Diagnostic::new(
+                "E101",
+                start,
+                "`repeat` needs a `join` to repeat",
+            ));
+        }
 
         let path = if self.is_word(0, "path") && matches!(self.nth(1), Tok::Ident(_)) {
             self.bump();
@@ -489,20 +800,12 @@ impl Parser<'_> {
         } else {
             None
         };
-
-        Ok(Clause::Hop(Hop {
+        Ok(Clause::Repeat(Repeat {
             optional,
-            shortest,
             from,
-            from_labels,
-            from_props,
-            dir,
-            types,
-            rel_var,
-            range,
             to,
-            to_labels,
-            to_props,
+            range,
+            body,
             path,
             span: start.to(self.prev_span()),
         }))
@@ -667,7 +970,12 @@ impl Parser<'_> {
     }
 
     fn link_spec(&mut self, start: Span) -> Res<Link> {
-        let from = self.ident("the node the relationship starts at")?;
+        if matches!(self.peek(), Tok::LParen) {
+            return Err(self
+                .unexpected("a node")
+                .hint("Trail has no arrow patterns; write `link a REL b` to create a -> b"));
+        }
+        let from = self.node_spec(self.span())?;
         if matches!(self.peek(), Tok::Kw(Kw::Out | Kw::In | Kw::Any)) {
             return Err(self.unexpected("a relationship type").hint(
                 "`link a REL b` always creates a -> b; to point the other way, swap the two names",
@@ -684,13 +992,30 @@ impl Parser<'_> {
         } else {
             None
         };
-        let to = self.ident("the node the relationship ends at")?;
-        if *self.peek() == Tok::Colon {
-            return Err(self.unexpected("the next clause").hint(
-                "`link` joins two nodes that already exist; bind or `create` the node first",
-            ));
-        }
+        // After a bare name, `{...}` describes the relationship. A labelled
+        // end is a new node and takes the first `{...}` as its own.
+        let to_start = self.span();
+        let to_var = self.optional_name("the node the relationship ends at")?;
+        let to_labels = self.labels()?;
+        let to_props = if to_labels.is_empty() {
+            Vec::new()
+        } else {
+            self.props()?
+        };
+        let to = NodeSpec {
+            var: to_var,
+            labels: to_labels,
+            props: to_props,
+            span: to_start.to(self.prev_span()),
+        };
         let props = self.props()?;
+        let rel_var = match rel_var {
+            None if *self.peek() == Tok::Kw(Kw::As) => {
+                self.bump();
+                Some(self.ident("a name for the relationship")?)
+            }
+            other => other,
+        };
         Ok(Link {
             from,
             ty,
@@ -808,7 +1133,33 @@ impl Parser<'_> {
             Tok::Le => BinOp::Le,
             Tok::Gt => BinOp::Gt,
             Tok::Ge => BinOp::Ge,
-            Tok::Kw(Kw::In) => BinOp::In,
+            Tok::Kw(Kw::In) => {
+                self.bump();
+                let rhs = self.in_list()?;
+                return Ok(binary(BinOp::In, lhs, rhs));
+            }
+            Tok::Kw(Kw::Like) => {
+                self.bump();
+                return self.like(lhs);
+            }
+            Tok::Kw(Kw::Between) => {
+                self.bump();
+                return self.between(lhs);
+            }
+            Tok::Kw(Kw::Not) if matches!(self.nth(1), Tok::Kw(Kw::Like | Kw::Between)) => {
+                self.bump();
+                let inner = if self.eat_kw(Kw::Like) {
+                    self.like(lhs)?
+                } else {
+                    self.bump();
+                    self.between(lhs)?
+                };
+                let span = inner.span;
+                return Ok(Expr {
+                    kind: ExprKind::Unary(UnOp::Not, Box::new(inner)),
+                    span,
+                });
+            }
             Tok::Kw(Kw::Contains) => BinOp::Contains,
             Tok::Kw(Kw::Matches) | Tok::RegexEq => BinOp::Matches,
             Tok::Kw(Kw::Starts) => {
@@ -826,7 +1177,7 @@ impl Parser<'_> {
             Tok::Kw(Kw::Not) if *self.nth(1) == Tok::Kw(Kw::In) => {
                 self.bump();
                 self.bump();
-                let rhs = self.additive()?;
+                let rhs = self.in_list()?;
                 let inner = binary(BinOp::In, lhs, rhs);
                 let span = inner.span;
                 return Ok(Expr {
@@ -866,6 +1217,90 @@ impl Parser<'_> {
         self.bump();
         let rhs = self.additive()?;
         Ok(binary(op, lhs, rhs))
+    }
+
+    /// What follows `in`. SQL's `in (1, 2, 3)` is read as the list.
+    fn in_list(&mut self) -> Res<Expr> {
+        if *self.peek() != Tok::LParen {
+            return self.additive();
+        }
+        let start = self.span();
+        let save = self.pos;
+        self.bump();
+        let first = self.expr()?;
+        let single = matches!(
+            first.kind,
+            ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Str(_) | ExprKind::Bool(_)
+        );
+        if *self.peek() != Tok::Comma && !(single && *self.peek() == Tok::RParen) {
+            self.pos = save;
+            return self.additive();
+        }
+        let mut items = vec![first];
+        while self.eat(&Tok::Comma) {
+            items.push(self.expr()?);
+        }
+        let end = self.expect(Tok::RParen, "`)`")?;
+        Ok(Expr {
+            kind: ExprKind::List(items),
+            span: start.to(end),
+        })
+    }
+
+    /// `x like "ab%"`, after `like`. The pattern is turned into the test
+    /// it stands for: `starts with`, `ends with`, `contains`, `=` or
+    /// `matches`.
+    fn like(&mut self, lhs: Expr) -> Res<Expr> {
+        let rhs = self.additive()?;
+        let ExprKind::Str(pattern) = &rhs.kind else {
+            return Err(Diagnostic::new(
+                "E101",
+                rhs.span,
+                "`like` takes a pattern written out as a string",
+            )
+            .hint("for a computed value use `starts with`, `ends with`, `contains` or `matches`"));
+        };
+        let inner = pattern.trim_matches('%');
+        let text = |value: &str| Expr {
+            kind: ExprKind::Str(value.to_string()),
+            span: rhs.span,
+        };
+        let (op, value) = if inner.contains(['%', '_']) || pattern == "%" || pattern == "%%" {
+            let mut regex = String::new();
+            for c in pattern.chars() {
+                match c {
+                    '%' => regex.push_str(".*"),
+                    '_' => regex.push('.'),
+                    c if r"\.^$|?*+()[]{}".contains(c) => {
+                        regex.push('\\');
+                        regex.push(c);
+                    }
+                    c => regex.push(c),
+                }
+            }
+            (BinOp::Matches, text(&regex))
+        } else {
+            let op = match (pattern.starts_with('%'), pattern.ends_with('%')) {
+                (true, true) => BinOp::Contains,
+                (false, true) => BinOp::StartsWith,
+                (true, false) => BinOp::EndsWith,
+                (false, false) => BinOp::Eq,
+            };
+            (op, text(inner))
+        };
+        Ok(binary(op, lhs, value))
+    }
+
+    /// `x between a and b`, after `between`: `x >= a and x <= b`.
+    fn between(&mut self, lhs: Expr) -> Res<Expr> {
+        let lo = self.additive()?;
+        self.expect(Tok::Kw(Kw::And), "`and` (as in `between 1 and 5`)")?;
+        let hi = self.additive()?;
+        Ok(binary(
+            BinOp::And,
+            binary(BinOp::Ge, lhs.clone(), lo),
+            binary(BinOp::Le, lhs, hi),
+        ))
     }
 
     fn additive(&mut self) -> Res<Expr> {
@@ -1027,8 +1462,8 @@ impl Parser<'_> {
     fn starts_pattern(&self, n: usize) -> bool {
         matches!(
             self.nth(n),
-            Tok::Kw(Kw::Find | Kw::Hop | Kw::Optional | Kw::Shortest)
-        )
+            Tok::Kw(Kw::Find | Kw::Hop | Kw::From | Kw::Join | Kw::Optional | Kw::Shortest)
+        ) || (n == 0 && self.is_word(0, "left") && self.clause_word())
     }
 
     fn primary(&mut self) -> Res<Expr> {
@@ -1070,8 +1505,8 @@ impl Parser<'_> {
                 self.bump();
                 self.expect(Tok::LParen, "`(` after `exists`")?;
                 if !self.starts_pattern(0) {
-                    return Err(self.unexpected("`hop` or `find`").hint(
-                        "`exists(...)` takes a pattern, e.g. `exists(hop p ACTED_IN _)`; to test a property use `p.prop is not null`",
+                    return Err(self.unexpected("`join` or `from`").hint(
+                        "`exists(...)` takes a pattern, e.g. `exists(join p ACTED_IN _)`; to test a property use `p.prop is not null`",
                     ));
                 }
                 return self.subquery(SubqueryKind::Exists, span);
@@ -1248,25 +1683,30 @@ impl Parser<'_> {
     /// after the `(`.
     fn subquery(&mut self, kind: SubqueryKind, start: Span) -> Res<Expr> {
         let (outer, allowed) = match kind {
-            SubqueryKind::Exists => ("exists", "only `find`, `hop` and `where` go inside"),
-            SubqueryKind::Count => ("count", "only `find`, `hop` and `where` go inside"),
+            SubqueryKind::Exists => ("exists", "only `from`, `join` and `where` go inside"),
+            SubqueryKind::Count => ("count", "only `from`, `join` and `where` go inside"),
             SubqueryKind::Collect => (
                 "collect",
-                "inside go `find`, `hop`, `where`, `each`, `keep`, then `return` of one value (and `sort`, `skip`, `limit`)",
+                "inside go `from`, `join`, `where`, `each`, then `select` of one value (and `order by`, `offset`, `limit`)",
             ),
         };
         let mut clauses = Vec::new();
+        let mut parsed = Vec::new();
         while !matches!(self.peek(), Tok::RParen | Tok::Eof) {
-            let clause = self.clause()?;
+            self.clause_into(&mut parsed)?;
+        }
+        for clause in self.arrange(parsed) {
             let pattern = matches!(
                 clause,
-                Clause::Find(_) | Clause::Hop(_) | Clause::Where { .. }
+                Clause::Find(_) | Clause::Hop(_) | Clause::Repeat(_) | Clause::Where { .. }
             );
             let shaping = matches!(
                 clause,
                 Clause::Each { .. }
                     | Clause::Keep(_)
                     | Clause::Return(_)
+                    | Clause::GroupBy { .. }
+                    | Clause::Having { .. }
                     | Clause::Sort { .. }
                     | Clause::Skip { .. }
                     | Clause::Limit { .. }
@@ -1351,7 +1791,7 @@ impl Parser<'_> {
         self.expect(Tok::LParen, "`(` after `do`")?;
         let mut body = Vec::new();
         while !matches!(self.peek(), Tok::RParen | Tok::Eof) {
-            body.push(self.clause()?);
+            self.clause_into(&mut body)?;
         }
         self.expect(Tok::RParen, "`)` to close `foreach`")?;
         Ok(Clause::Foreach(Foreach {
@@ -1497,10 +1937,10 @@ fn dotted(expr: &Expr) -> Option<String> {
 fn clause_hint(tok: &Tok) -> Option<String> {
     let word = match tok {
         Tok::Ident(word) => word,
-        Tok::Kw(Kw::With) => return Some("to carry values forward, use `keep`".to_string()),
+        Tok::Kw(Kw::With) => return Some("to carry values forward, use `select`".to_string()),
         Tok::Kw(Kw::And | Kw::Or) => return Some("a condition must follow `where`".to_string()),
         Tok::Kw(Kw::As) => {
-            return Some("`as` names a value in `keep` or `return`".to_string());
+            return Some("`as` names a value in `select`".to_string());
         }
         _ => return None,
     };
@@ -1508,13 +1948,12 @@ fn clause_hint(tok: &Tok) -> Option<String> {
     let trail = match lower.as_str() {
         "match" => {
             return Some(
-                "in Trail, write `find x: Label` to bind a node and `hop a REL b` to follow a relationship"
+                "in Trail, write `from x: Label` to bind a node and `join a REL b` to follow a relationship"
                     .to_string(),
             );
         }
-        "with" => "keep",
-        "order" => "sort",
-        "select" => "return",
+        "with" => "select",
+        "order" => "order by",
         "unwind" => "each x in list",
         "foreach" => "each x in list",
         _ => {

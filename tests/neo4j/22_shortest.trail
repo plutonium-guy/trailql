@@ -1,4 +1,6 @@
-find a: Person where a.name = "Gary Sinise"
-find b: Person where b.name = "Ron Howard"
-shortest hop a out FOLLOWS b path p
-return length(p) as hops, [n in nodes(p) | n.name] as names
+from a: Person
+where a.name = "Gary Sinise"
+from b: Person
+where b.name = "Ron Howard"
+shortest join a out FOLLOWS b path p
+select length(p) as hops, [n in nodes(p) | n.name] as names

@@ -57,7 +57,7 @@
   </fieldset>
   <details class="schema" id="schema-box">
     <summary>Graph schema <span id="schema-state"></span></summary>
-    <p>With a schema, Trail works out hop directions for you and catches unknown labels, relationships and properties. Leave it empty to skip those checks; hops then need <code>out</code>, <code>in</code> or <code>any</code>.</p>
+    <p>With a schema, Trail works out join directions for you and catches unknown labels, relationships, properties and mismatched types. Leave it empty to skip those checks; a join then reads left to right unless it says <code>in</code> or <code>any</code>.</p>
     <textarea id="schema" spellcheck="false" aria-label="Schema as JSON" rows="12"></textarea>
     <p class="schema-error" id="schema-error" role="alert"></p>
   </details>

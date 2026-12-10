@@ -1,0 +1,3 @@
+from n: Supplier | Warehouse
+select labels(n)[0] as kind, count(*) as total
+order by kind

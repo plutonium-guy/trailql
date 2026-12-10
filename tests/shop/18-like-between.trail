@@ -1,0 +1,4 @@
+from p: Product
+where p.name like "%e%" and p.price between 30 and 120 and p.sku not in ("K1")
+select p.name, p.price
+order by p.price

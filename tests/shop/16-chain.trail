@@ -1,0 +1,5 @@
+# One join, three steps: a single pattern.
+from c: Customer {name: "Ana"}
+join c PLACED o CONTAINS p SUPPLIED_BY s
+select distinct s.name
+order by s.name

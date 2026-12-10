@@ -1,9 +1,11 @@
 # Sorting and limiting across a union needs it wrapped in a sub.
 sub (
-  find p: Person return p.name as name
+  from p: Person
+  select p.name as name
   union
-  find m: Movie return m.title as name
+  from m: Movie
+  select m.title as name
 )
-return name
-sort name
+select name
+order by name
 limit 3

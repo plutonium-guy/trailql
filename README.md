@@ -1,16 +1,16 @@
 # Trail
 
-A small graph query language that compiles to Cypher. Built to be easy for
-people to read and hard for language models to get wrong.
+A graph query language that reads like SQL and compiles to Cypher. It checks
+every query against your schema before a database sees it, which is what
+makes it safe to hand to a language model.
 
 ```
-find p: Person {name: $actor}
-hop p ACTED_IN m: Movie
-hop m DIRECTED d: Person
-keep d, count(m) as films
-where films >= 2
-return d.name, films
-sort films desc
+from p: Person {name: $actor}
+join p ACTED_IN m: Movie
+join d: Person DIRECTED m
+select d.name, count(m) as films
+having films >= 2
+order by films desc
 limit 5
 ```
 
@@ -19,27 +19,30 @@ compiles to
 ```cypher
 MATCH (p:Person {name: $actor})
 MATCH (p)-[:ACTED_IN]->(m:Movie)
-MATCH (m)<-[:DIRECTED]-(d:Person)
-WITH d, count(m) AS films
+MATCH (d:Person)-[:DIRECTED]->(m)
+WITH d.name AS `d.name`, count(m) AS films
 WHERE films >= 2
-RETURN d.name, films
+RETURN `d.name`, films
 ORDER BY films DESC
 LIMIT 5
 ```
 
-Note the second hop: the query never said which way `DIRECTED` points. Trail
-read that from the schema.
+`from`, `where`, `select`, `having`, `order by`, `limit` mean what they do in
+SQL. The one new idea is the `join`: it follows a named relationship instead
+of matching keys, and when you leave the direction out Trail reads it from
+the schema. SQL's clause order (`select ... from ... join ... where ...
+group by ...`) is accepted too.
 
 ## Why
 
-Cypher's hard parts are the same for people and models:
-
 | Cypher problem | Trail answer |
 |---|---|
-| ASCII-art patterns `(a)-[:R]->(b)` with easy-to-flip arrows | `hop a R b`; direction comes from the schema, or from a plain word (`out`, `in`, `any`) |
-| Misspelled or invented labels, types, properties fail at the database, or silently return nothing | Checked against a schema at compile time, with "did you mean" |
-| `WITH` / `WHERE` / aggregation rules are subtle | One rule: `keep` carries values forward, `where` filters what is in scope |
-| Errors are terse and one at a time | Every error has a code, a position and a concrete hint, and all are reported together |
+| ASCII-art patterns `(a)-[:R]->(b)` with easy-to-flip arrows | `join a R b`; direction comes from the schema, or from a plain word (`out`, `in`, `any`) |
+| Misspelled or invented labels, types and properties are only warnings, and the query returns nothing | Errors at compile time, with "did you mean" and the list of what exists |
+| A relationship's property asked of a node (`p.quantity`) silently gives `null` | Error, with the line that names the relationship |
+| `"1950"` compared with a number is silently false | Type error, from the schema's property types |
+| `WITH` / `WHERE` / aggregation rules are subtle | `select` in the middle is a step; `where` after it filters the step; `having` filters the result |
+| SQL habits (`group by p` while selecting `p.name`) change the answer without notice | `group by` is optional, and checked against what `select` really groups by |
 | Models paste user values into query text, or write when they should only read | `$params` are first class; write clauses and procedure calls are rejected unless switched on |
 
 ## Install
@@ -54,12 +57,12 @@ This puts a `trail` binary on your path. Requires a Rust toolchain.
 
 ```sh
 trail compile query.trail --schema schema.json   # print Cypher
-trail compile -e 'find p: Person return p.name' -s schema.json
+trail compile -e 'from p: Person select p.name' -s schema.json
 cat query.trail | trail compile -s schema.json   # standard input
 trail check query.trail -s schema.json           # validate only
 trail prompt -s schema.json                      # text to give a model
 trail from-cypher query.cypher                   # Cypher back to Trail
-trail fmt query.trail                            # reformat, one clause per line
+trail fmt query.trail                            # rewrite in the one standard spelling
 ```
 
 Queries are read-only by default. These switches widen that, on `compile`,
@@ -94,25 +97,24 @@ Exit status: `0` the query is valid, `1` the query has errors, `2` the tool
 could not run (unreadable file, invalid schema).
 
 The schema is optional. Without it Trail still compiles, but checks only
-syntax and variable use, and every hop must state its direction.
+syntax and variable use, and every join reads left to right.
 
 ## Cypher to Trail
 
 ```sh
 $ trail from-cypher -e 'MATCH (a:Person {name: $n})-[:ACTED_IN]->(m)<-[:ACTED_IN]-(co) RETURN co.name'
-find a: Person
-hop a out ACTED_IN as r1 m
-hop m in ACTED_IN as r2 co
-where r1 != r2 and a.name = $n
-return co.name
+join a: Person out ACTED_IN m in ACTED_IN co
+where a.name = $n
+select co.name
 ```
 
 Directions are always written out, so the result compiles without a schema.
-The `r1 != r2` is not noise: Cypher never uses one relationship twice in a
-`MATCH`, Trail's hops are independent, and the converter keeps the meaning.
-Cypher that Trail cannot say exactly (an `OPTIONAL MATCH` longer than one
-step, a path variable over several relationships, label alternatives) is
-refused with error `E301` and a hint, never converted loosely.
+A multi-step pattern stays one chained `join`, which keeps Cypher's rule
+that a pattern never uses one relationship twice; where two separate
+patterns of a `MATCH` could, the converter adds `r1 <> r2`. Cypher that
+Trail cannot say exactly (an `OPTIONAL MATCH` of several comma-separated
+patterns, `MERGE` of a long pattern) is refused with error `E301` and a
+hint, never converted loosely.
 
 ## In the browser
 
@@ -149,9 +151,9 @@ let cypher = compile_with("create p: Person {name: $n}", Some(&schema), options)
 
 // The other direction, and the formatter.
 let trail = trailql::to_trail("MATCH (p:Person) RETURN p.name");
-let tidy = trailql::format("find p:Person return p.name");
+let tidy = trailql::format("select p.name from p:Person");
 
-match compile("find p: Person return p.name", Some(&schema)) {
+match compile("from p: Person select p.name", Some(&schema)) {
     Ok(cypher) => println!("{cypher}"),
     Err(errors) => {
         for e in errors {
@@ -171,23 +173,51 @@ match compile("find p: Person return p.name", Some(&schema)) {
 
 ## Status
 
-Version 0.4. Reads (patterns, paths, shortest paths, aggregation, `case`,
-lists, maps, map projections, `reduce`, pattern subqueries, `sub` subqueries,
-`union`), writes, `foreach`, `load csv`, procedure calls, index and
-constraint commands, type and function-name checks, and conversion from
+Version 0.5. Reads (joins, chains, optional chains, variable-length and
+shortest paths, quantified path patterns, aggregation with `having`, `case`,
+lists, maps, map projections, `reduce`, pattern subqueries, `sub`
+subqueries, `union`), writes, `foreach`, `load csv`, procedure calls, index
+and constraint commands, type and function-name checks, and conversion from
 Cypher. What is still missing from Cypher is listed in
 [docs/language.md](docs/language.md#not-covered).
+
+0.5 changed the standard spelling to SQL's words. Everything written for
+0.4 (`find`, `hop`, `keep`, `return`, `sort`, `skip`) still compiles;
+`trail fmt` rewrites it.
+
+## Does the checker help a model?
+
+`scripts/checker-eval.py` asks a model 48 questions over a 55-label graph,
+three times each, once in Trail with the compiler's errors as feedback and
+once in Cypher with Neo4j's `EXPLAIN` errors and warnings as feedback, two
+repairs allowed. Answers are compared with a reference query's rows.
+
+| Model | Arm | Right first try | Right in the end | Wrong, not flagged |
+|---|---|---|---|---|
+| Haiku | Trail + checker | 140 | 144 | 0 |
+| Haiku | Cypher + EXPLAIN | 139 | 141 | 3 |
+| Sonnet | Trail + checker | 144 | 144 | 0 |
+| Sonnet | Cypher + EXPLAIN | 144 | 144 | 0 |
+
+Out of 144 per row. This is the second run; the guide and compiler were
+changed after the first, on the same questions, so it is not a held-out
+result. In the first run Sonnet did worse in Trail (141 right, 3 wrong
+unflagged) than in Cypher (144). Haiku's three Cypher misses were the same
+in both runs: a relationship's property read from a node, which `EXPLAIN`
+cannot see and Trail rejects with the fix in the hint. Both runs, and what
+they do not show, are in [docs/design.md](docs/design.md#evaluation).
 
 ## Tests
 
 ```sh
 cargo test                # compiler and converter: text in, text or error codes out
-scripts/neo4j-test.sh     # live: 72 cases over two graphs in Neo4j 5 (needs Docker)
+scripts/neo4j-test.sh     # live: 79 cases over two graphs in Neo4j 5 (needs Docker)
 scripts/neo4j-test.sh --roundtrip   # same, after Trail -> Cypher -> Trail -> Cypher
 scripts/neo4j-test.sh --explain     # only ask Neo4j to plan each query
 scripts/explain-sweep.sh            # Neo4j plans every query the compiler tests produce
 scripts/memgraph-test.sh            # compatibility report against Memgraph
 scripts/llm-eval.py haiku           # a model answers 34 questions in Trail and in Cypher (needs `claude`)
+scripts/checker-eval.py --models haiku,sonnet --trials 3   # the 55-label evaluation, see below
 scripts/neo4j-test.sh --down    # remove the test container
 ```
 

@@ -1,5 +1,5 @@
 load csv "file:///genres.csv" as row
 create _: Genre {name: row.name}
-keep count(*) as made
-find g: Genre
-return made, count(g) as genres
+select count(*) as made
+from g: Genre
+select made, count(g) as genres

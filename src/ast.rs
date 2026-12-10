@@ -71,6 +71,18 @@ pub enum Clause {
     Foreach(Foreach),
     Load(Load),
     Admin(Admin),
+    /// `group by a, b`: optional, and only ever a statement of what the
+    /// `select` before it already groups by.
+    GroupBy {
+        exprs: Vec<Expr>,
+        span: Span,
+    },
+    /// `having cond`: a filter on the rows of the final `select`.
+    Having {
+        expr: Expr,
+        span: Span,
+    },
+    Repeat(Repeat),
 }
 
 impl Clause {
@@ -87,6 +99,8 @@ impl Clause {
             Clause::Foreach(x) => x.span,
             Clause::Load(x) => x.span,
             Clause::Admin(x) => x.span,
+            Clause::Repeat(x) => x.span,
+            Clause::GroupBy { span, .. } | Clause::Having { span, .. } => *span,
             Clause::Where { span, .. }
             | Clause::Sort { span, .. }
             | Clause::Skip { span, .. }
@@ -101,13 +115,15 @@ impl Clause {
     /// The keyword a writer would recognise the clause by.
     pub fn keyword(&self) -> &'static str {
         match self {
-            Clause::Find(_) => "find",
-            Clause::Hop(_) => "hop",
+            Clause::Find(_) => "from",
+            Clause::Hop(_) => "join",
             Clause::Where { .. } => "where",
-            Clause::Keep(_) => "keep",
-            Clause::Return(_) => "return",
-            Clause::Sort { .. } => "sort",
-            Clause::Skip { .. } => "skip",
+            Clause::Keep(_) | Clause::Return(_) => "select",
+            Clause::Sort { .. } => "order by",
+            Clause::Skip { .. } => "offset",
+            Clause::GroupBy { .. } => "group by",
+            Clause::Having { .. } => "having",
+            Clause::Repeat(_) => "repeat",
             Clause::Limit { .. } => "limit",
             Clause::Each { .. } => "each",
             Clause::Call(_) => "call",
@@ -143,7 +159,9 @@ pub struct Find {
     pub optional: bool,
     pub var: Ident,
     pub labels: Vec<Ident>,
-    /// `find p: Person {name: "Ann"}`: property values the node must have.
+    /// `from n: A | B`: any one of the labels, rather than all of them.
+    pub any_label: bool,
+    /// `from p: Person {name: "Ann"}`: property values the node must have.
     pub props: Props,
     pub span: Span,
 }
@@ -176,7 +194,12 @@ pub struct Hop {
     pub from: Ident,
     /// Labels written on the starting node: `hop d: Person DIRECTED m`.
     pub from_labels: Vec<Ident>,
+    pub from_any_label: bool,
     pub from_props: Props,
+    /// A further step of the pattern the previous `join` began:
+    /// `join a R b S c` is two hops matched as one pattern. `from` repeats
+    /// the previous target, or is `_` when that was anonymous.
+    pub chain: bool,
     /// `None` means "work it out from the schema".
     pub dir: Option<Dir>,
     pub types: Vec<Ident>,
@@ -185,6 +208,7 @@ pub struct Hop {
     /// `None` is the anonymous target `_`.
     pub to: Option<Ident>,
     pub to_labels: Vec<Ident>,
+    pub to_any_label: bool,
     pub to_props: Props,
     /// Name for the whole path walked.
     pub path: Option<Ident>,
@@ -219,6 +243,20 @@ pub struct SortKey {
     pub desc: bool,
     /// `nulls first` (true) or `nulls last` (false), when stated.
     pub nulls_first: Option<bool>,
+}
+
+/// `repeat a to b *1..3 ( join x KNOWS y where y.age > x.age )`: the
+/// pattern in brackets, walked end to end the stated number of times.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Repeat {
+    pub optional: bool,
+    pub from: NodeSpec,
+    pub to: NodeSpec,
+    pub range: Range,
+    /// `join` clauses forming one chain, then at most one `where`.
+    pub body: Vec<Clause>,
+    pub path: Option<Ident>,
+    pub span: Span,
 }
 
 /// `sub ( ... )`: a nested query run once per incoming row.
@@ -339,18 +377,20 @@ pub struct NodeSpec {
     pub span: Span,
 }
 
-/// A relationship to create or merge, always from `from` to `to`.
+/// A relationship to create or merge, always from `from` to `to`. An end
+/// written with a label or properties is a node created along with it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Link {
-    pub from: Ident,
+    pub from: NodeSpec,
     pub ty: Ident,
     pub rel_var: Option<Ident>,
-    pub to: Ident,
+    pub to: NodeSpec,
     pub props: Props,
     pub span: Span,
 }
 
 #[derive(Debug, Clone, PartialEq)]
+#[allow(clippy::large_enum_variant)]
 pub enum MergeTarget {
     Node(NodeSpec),
     Link(Link),
@@ -493,4 +533,142 @@ pub enum BinOp {
     Div,
     Mod,
     Pow,
+}
+
+impl Clause {
+    /// The expressions written directly in this clause, for the clauses
+    /// that read. Nested clauses (`sub`, `foreach`, `repeat`) are left out.
+    pub fn exprs_mut(&mut self) -> Vec<&mut Expr> {
+        fn props(list: &mut Props) -> impl Iterator<Item = &mut Expr> {
+            list.iter_mut().map(|(_, value)| value)
+        }
+        match self {
+            Clause::Find(f) => props(&mut f.props).collect(),
+            Clause::Hop(h) => props(&mut h.from_props)
+                .chain(props(&mut h.to_props))
+                .collect(),
+            Clause::Where { expr, .. }
+            | Clause::Having { expr, .. }
+            | Clause::Skip { expr, .. }
+            | Clause::Limit { expr, .. } => vec![expr],
+            Clause::Keep(p) | Clause::Return(p) => {
+                p.items.iter_mut().map(|item| &mut item.expr).collect()
+            }
+            Clause::GroupBy { exprs, .. } | Clause::Delete { exprs, .. } => {
+                exprs.iter_mut().collect()
+            }
+            Clause::Sort { keys, .. } => keys.iter_mut().map(|k| &mut k.expr).collect(),
+            Clause::Each { list, .. } => vec![list],
+            Clause::Call(c) => c.args.iter_mut().collect(),
+            Clause::Create(n) => props(&mut n.props).collect(),
+            Clause::Set { items, .. } => items
+                .iter_mut()
+                .filter_map(|item| match item {
+                    SetItem::Prop { value, .. }
+                    | SetItem::Update { value, .. }
+                    | SetItem::Replace { value, .. } => Some(value),
+                    SetItem::Labels { .. } => None,
+                })
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+}
+
+impl NodeSpec {
+    /// Written with a label or properties: a node of its own, not a
+    /// reference to one bound earlier.
+    pub fn declared(&self) -> bool {
+        !self.labels.is_empty() || !self.props.is_empty()
+    }
+}
+
+impl Expr {
+    pub fn var(name: &str, span: Span) -> Expr {
+        Expr {
+            kind: ExprKind::Var(name.to_string()),
+            span,
+        }
+    }
+
+    /// The expressions directly inside this one. Subqueries are opaque.
+    pub fn children_mut(&mut self) -> Vec<&mut Expr> {
+        match &mut self.kind {
+            ExprKind::Int(_)
+            | ExprKind::Float(_)
+            | ExprKind::Str(_)
+            | ExprKind::Bool(_)
+            | ExprKind::Null
+            | ExprKind::Param(_)
+            | ExprKind::Var(_)
+            | ExprKind::Subquery { .. } => Vec::new(),
+            ExprKind::Prop(base, _) => vec![base],
+            ExprKind::Call { args, .. } => args.iter_mut().collect(),
+            ExprKind::List(items) => items.iter_mut().collect(),
+            ExprKind::Map(entries) => entries.iter_mut().map(|(_, v)| v).collect(),
+            ExprKind::Index(a, b) => vec![a, b],
+            ExprKind::Slice(base, lo, hi) => {
+                let mut out: Vec<&mut Expr> = vec![base];
+                out.extend(lo.as_deref_mut());
+                out.extend(hi.as_deref_mut());
+                out
+            }
+            ExprKind::Unary(_, inner) => vec![inner],
+            ExprKind::Binary(_, a, b) => vec![a, b],
+            ExprKind::IsNull { expr, .. } | ExprKind::HasLabel { expr, .. } => vec![expr],
+            ExprKind::Case {
+                subject,
+                arms,
+                default,
+            } => {
+                let mut out: Vec<&mut Expr> = Vec::new();
+                out.extend(subject.as_deref_mut());
+                for (when, then) in arms {
+                    out.push(when);
+                    out.push(then);
+                }
+                out.extend(default.as_deref_mut());
+                out
+            }
+            ExprKind::ListComp {
+                list, pred, value, ..
+            } => {
+                let mut out: Vec<&mut Expr> = vec![list];
+                out.extend(pred.as_deref_mut());
+                out.extend(value.as_deref_mut());
+                out
+            }
+            ExprKind::Quantifier { list, pred, .. } => vec![list, pred],
+            ExprKind::MapProjection { items, .. } => items
+                .iter_mut()
+                .filter_map(|item| match item {
+                    ProjectionItem::Pair(_, value) => Some(value),
+                    _ => None,
+                })
+                .collect(),
+            ExprKind::Reduce {
+                init, list, body, ..
+            } => vec![init, list, body],
+        }
+    }
+
+    /// Calls `f` on this expression and everything inside it, outermost
+    /// first. `f` returns false to leave an expression's insides alone.
+    pub fn walk_mut(&mut self, f: &mut impl FnMut(&mut Expr) -> bool) {
+        if f(self) {
+            for child in self.children_mut() {
+                child.walk_mut(f);
+            }
+        }
+    }
+
+    /// Whether `test` holds for this expression or any inside it.
+    pub fn any(&self, test: &impl Fn(&Expr) -> bool) -> bool {
+        let mut hit = false;
+        self.clone().walk_mut(&mut |e| {
+            hit |= test(e);
+            !hit
+        });
+        hit
+    }
 }

@@ -1,5 +1,5 @@
-find w: Warehouse
-hop w STOCKS as st p
+from w: Warehouse
+join w STOCKS p as st
 where st.units < 6
-return w.city, p.name, st.units
-sort w.city, p.name
+select w.city, p.name, st.units
+order by w.city, p.name

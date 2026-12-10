@@ -1,6 +1,6 @@
-find p: Person
-optional hop p DIRECTED m
-keep p, min(m.released) as first
-return p.name, first
-sort first nulls first, p.name
+from p: Person
+left join p DIRECTED m
+select p, min(m.released) as first
+select p.name, first
+order by first nulls first, p.name
 limit 5

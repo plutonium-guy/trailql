@@ -1,0 +1,7 @@
+# Written the way SQL orders its clauses; `group by` only restates the select.
+select c.city, count(o) as orders
+from c: Customer
+join c PLACED o
+group by c.city
+having orders >= 1
+order by orders desc, c.city

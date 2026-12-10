@@ -43,10 +43,15 @@ pub fn parse_cypher(src: &str) -> Result<Query, Diagnostic> {
     Ok(Query { parts })
 }
 
+#[derive(Default)]
 struct Node {
     var: Option<String>,
     labels: Vec<String>,
+    /// `:A|B` rather than `:A:B`.
+    any_label: bool,
     props: Props,
+    /// `(n WHERE ...)`.
+    cond: Option<Expr>,
 }
 
 struct Rel {
@@ -63,6 +68,9 @@ struct Path {
     shortest: Shortest,
     nodes: Vec<Node>,
     rels: Vec<Rel>,
+    /// `(a) ((x)-[:R]->(y) WHERE ...){1,3} (b)`: the group between the
+    /// two nodes, its filter, and how often it repeats.
+    repeat: Option<(Box<Path>, Option<Expr>, Range)>,
     span: Span,
 }
 
@@ -570,35 +578,81 @@ impl Cypher<'_> {
             }
             _ => None,
         };
-        let labels = if *self.peek() == Tok::Colon {
-            let mut names = Vec::new();
-            while self.eat(&Tok::Colon) {
-                names.push(self.name("a label")?);
-                while self.eat(&Tok::Amp) {
-                    names.push(self.name("a label")?);
+        let mut labels = Vec::new();
+        let mut any_label = false;
+        while self.eat(&Tok::Colon) {
+            labels.push(self.name("a label")?);
+            while matches!(self.peek(), Tok::Amp | Tok::Pipe) {
+                let any = self.bump() == Tok::Pipe;
+                if labels.len() > 1 && any != any_label {
+                    return Err(self.unsupported(
+                        self.span(),
+                        "a label expression mixing `&` and `|`",
+                        "match on one kind and test the rest in WHERE",
+                    ));
                 }
+                any_label = any;
+                self.eat(&Tok::Colon);
+                labels.push(self.name("a label")?);
             }
-            names
-        } else {
-            Vec::new()
-        };
-        if *self.peek() == Tok::Pipe {
-            return Err(self.unsupported(
-                self.span(),
-                "a label alternative (`:A|B`)",
-                "match without the label and test `WHERE n:A OR n:B`",
-            ));
         }
         let props = self.map()?;
-        if self.kw(0, "WHERE") {
-            return Err(self.unsupported(
-                self.span(),
-                "a WHERE inside a node pattern",
-                "move the condition to the WHERE after the pattern",
-            ));
-        }
+        let cond = if self.eat_kw("WHERE") {
+            let outer = self.bound.clone();
+            self.bound.extend(var.clone());
+            let cond = self.expr();
+            self.bound = outer;
+            Some(cond?)
+        } else {
+            None
+        };
         self.expect(Tok::RParen, "`)` to close the node")?;
-        Ok(Node { var, labels, props })
+        Ok(Node {
+            var,
+            labels,
+            any_label,
+            props,
+            cond,
+        })
+    }
+
+    /// `+`, `*`, `{2}`, `{1,3}`, `{2,}`, `{,3}` after a relationship or a
+    /// bracketed pattern.
+    fn quantifier(&mut self) -> Res<Option<Range>> {
+        let int = |c: &mut Self| match c.peek().clone() {
+            Tok::Int(n) => {
+                c.bump();
+                n.parse::<u32>().ok()
+            }
+            _ => None,
+        };
+        if self.eat(&Tok::Plus) {
+            return Ok(Some(Range {
+                min: None,
+                max: None,
+            }));
+        }
+        if self.eat(&Tok::Star) {
+            return Ok(Some(Range {
+                min: Some(0),
+                max: None,
+            }));
+        }
+        if *self.peek() != Tok::LBrace || !matches!(self.nth(1), Tok::Int(_) | Tok::Comma) {
+            return Ok(None);
+        }
+        self.bump();
+        let min = int(self);
+        let range = if self.eat(&Tok::Comma) {
+            Range {
+                min,
+                max: int(self),
+            }
+        } else {
+            Range { min, max: min }
+        };
+        self.expect(Tok::RBrace, "`}`")?;
+        Ok(Some(range))
     }
 
     fn rel(&mut self) -> Res<Rel> {
@@ -651,6 +705,10 @@ impl Cypher<'_> {
             (false, true) => Dir::Out,
             _ => Dir::Any,
         };
+        // `-[:R]->{1,3}` and `-[:R]->+` say what `-[:R*1..3]->` does.
+        if rel.range.is_none() {
+            rel.range = self.quantifier()?;
+        }
         Ok(rel)
     }
 
@@ -676,8 +734,36 @@ impl Cypher<'_> {
         }
         let mut nodes = vec![self.node()?];
         let mut rels = Vec::new();
-        while matches!(self.peek(), Tok::Minus)
-            || (*self.peek() == Tok::Lt && *self.nth(1) == Tok::Minus)
+        let mut repeat = None;
+        if *self.peek() == Tok::LParen && *self.nth(1) == Tok::LParen && shortest == Shortest::No {
+            self.bump();
+            let inner = self.path()?;
+            let filter = self.filter(std::slice::from_ref(&inner))?;
+            self.expect(Tok::RParen, "`)` to close the repeated pattern")?;
+            let Some(range) = self.quantifier()? else {
+                return Err(self.expected("how often the pattern repeats, e.g. `{1,3}` or `+`"));
+            };
+            nodes.push(if *self.peek() == Tok::LParen {
+                self.node()?
+            } else {
+                Node::default()
+            });
+            if matches!(self.peek(), Tok::Minus | Tok::Lt | Tok::LParen)
+                || inner.var.is_some()
+                || inner.repeat.is_some()
+                || inner.rels.is_empty()
+            {
+                return Err(self.unsupported(
+                    span,
+                    "a quantified pattern joined to further pattern parts",
+                    "Trail repeats one chain between two nodes: `repeat a to b *1..3 ( join x REL y )`",
+                ));
+            }
+            repeat = Some((Box::new(inner), filter, range));
+        }
+        while repeat.is_none()
+            && (matches!(self.peek(), Tok::Minus)
+                || (*self.peek() == Tok::Lt && *self.nth(1) == Tok::Minus))
         {
             rels.push(self.rel()?);
             nodes.push(self.node()?);
@@ -690,20 +776,130 @@ impl Cypher<'_> {
             shortest,
             nodes,
             rels,
+            repeat,
             span,
         })
     }
 
     /// Conditions that a node's inline labels and properties stand for.
-    fn node_conds(name: &str, labels: &[String], props: Props, conds: &mut Vec<Expr>) {
-        if !labels.is_empty() {
-            conds.push(ex(ExprKind::HasLabel {
+    fn node_conds(name: &str, node: &mut Node, conds: &mut Vec<Expr>) {
+        let has = |labels: Vec<Ident>| {
+            ex(ExprKind::HasLabel {
                 expr: Box::new(var(name)),
-                labels: labels.iter().map(|l| id(l)).collect(),
+                labels,
                 negated: false,
+            })
+        };
+        let labels: Vec<Ident> = node.labels.drain(..).map(|l| id(&l)).collect();
+        if node.any_label {
+            let tests = labels.into_iter().map(|l| has(vec![l]));
+            conds.extend(tests.reduce(|a, b| binary(BinOp::Or, a, b)));
+        } else if !labels.is_empty() {
+            conds.push(has(labels));
+        }
+        Self::prop_conds(name, std::mem::take(&mut node.props), conds);
+    }
+
+    /// One pattern as a single chained `join`, left to right. Conditions
+    /// that its inline properties stand for are added to `conds`.
+    fn chain(
+        &mut self,
+        mut nodes: Vec<Node>,
+        rels: Vec<Rel>,
+        optional: bool,
+        path_var: Option<&str>,
+        span: Span,
+        conds: &mut Vec<Expr>,
+    ) -> Vec<Clause> {
+        let mut out = Vec::new();
+        let start = match nodes[0].var.clone() {
+            Some(name) => name,
+            None => self.fresh("n"),
+        };
+        let start_bound = !self.bound.insert(start.clone());
+        let (mut from_labels, mut from_any) = (Vec::new(), false);
+        if start_bound {
+            Self::node_conds(&start, &mut nodes[0], conds);
+        } else {
+            from_labels = nodes[0].labels.iter().map(|l| id(l)).collect();
+            from_any = nodes[0].any_label;
+            Self::prop_conds(&start, std::mem::take(&mut nodes[0].props), conds);
+        }
+        let mut from = id(&start);
+        for (k, rel) in rels.into_iter().enumerate() {
+            let to = &mut nodes[k + 1];
+            if to.var.is_none() && !to.props.is_empty() {
+                to.var = Some(self.fresh("n"));
+            }
+            let to_name = to.var.clone();
+            let to_bound = to_name.as_ref().is_some_and(|v| self.bound.contains(v));
+            let (mut to_labels, mut to_any) = (Vec::new(), false);
+            match &to_name {
+                Some(name) if to_bound => Self::node_conds(name, to, conds),
+                Some(name) => {
+                    to_labels = to.labels.iter().map(|l| id(l)).collect();
+                    to_any = to.any_label;
+                    Self::prop_conds(name, std::mem::take(&mut to.props), conds);
+                    self.bound.insert(name.clone());
+                }
+                None => {
+                    to_labels = to.labels.iter().map(|l| id(l)).collect();
+                    to_any = to.any_label;
+                }
+            }
+            let mut rel_var = rel.var.clone();
+            if !rel.props.is_empty() && rel_var.is_none() {
+                rel_var = Some(self.fresh("r"));
+            }
+            if let Some(name) = &rel_var {
+                self.bound.insert(name.clone());
+                self.rel_conds(name, rel.range.is_some(), rel.props, conds);
+            }
+            let next = id(to_name.as_deref().unwrap_or("_"));
+            out.push(Clause::Hop(Hop {
+                optional,
+                shortest: Shortest::No,
+                from: std::mem::replace(&mut from, next),
+                from_labels: std::mem::take(&mut from_labels),
+                from_any_label: std::mem::take(&mut from_any),
+                from_props: Vec::new(),
+                chain: k > 0,
+                dir: Some(rel.dir),
+                types: if rel.types.is_empty() {
+                    vec![id("_")]
+                } else {
+                    rel.types.iter().map(|t| id(t)).collect()
+                },
+                rel_var: rel_var.as_deref().map(id),
+                range: rel.range,
+                to: to_name.as_deref().map(id),
+                to_labels,
+                to_any_label: to_any,
+                to_props: Vec::new(),
+                path: path_var.filter(|_| k == 0).map(id),
+                span,
             }));
         }
-        Self::prop_conds(name, props, conds);
+        out
+    }
+
+    /// The conditions a relationship's inline properties stand for. On a
+    /// variable-length relationship they hold for every step.
+    fn rel_conds(&mut self, name: &str, many: bool, props: Props, conds: &mut Vec<Expr>) {
+        if !many {
+            return Self::prop_conds(name, props, conds);
+        }
+        let item = self.fresh("r");
+        let mut each = Vec::new();
+        Self::prop_conds(&item, props, &mut each);
+        if let Some(pred) = each.into_iter().reduce(|a, b| binary(BinOp::And, a, b)) {
+            conds.push(ex(ExprKind::Quantifier {
+                kind: "all".to_string(),
+                var: id(&item),
+                list: Box::new(var(name)),
+                pred: Box::new(pred),
+            }));
+        }
     }
 
     fn prop_conds(name: &str, props: Props, conds: &mut Vec<Expr>) {
@@ -731,6 +927,16 @@ impl Cypher<'_> {
     ) -> Res<()> {
         let first = out.len();
         let mut conds: Vec<Expr> = Vec::new();
+        for node in paths.iter_mut().flat_map(|p| &mut p.nodes) {
+            conds.extend(node.cond.take());
+        }
+        // A pattern of several relationships stays one pattern: a chained
+        // `join`. That keeps an OPTIONAL MATCH all-or-nothing, lets a named
+        // path span it, and keeps its relationships distinct.
+        let chained: Vec<bool> = paths
+            .iter()
+            .map(|p| p.rels.len() > 1 && p.shortest == Shortest::No)
+            .collect();
 
         // Name the relationships that need telling apart.
         let mut plain: Vec<(usize, usize)> = Vec::new();
@@ -766,7 +972,9 @@ impl Cypher<'_> {
                 // The same variable twice is one relationship, by intent.
                 let (va, vb) = (&paths[a.0].rels[a.1].var, &paths[b.0].rels[b.1].var);
                 let same = va.is_some() && va == vb;
-                if overlap && !same {
+                // Within one chained pattern the rule holds by itself.
+                let together = a.0 == b.0 && chained[a.0];
+                if overlap && !same && !together {
                     distinct_pairs.push((*a, *b));
                 }
             }
@@ -800,14 +1008,97 @@ impl Cypher<'_> {
             conds.push(cond);
         }
 
-        for path in paths {
+        for (path, chained) in paths.into_iter().zip(chained) {
             let single = path.rels.len() == 1;
-            if path.var.is_some() && !single {
-                return Err(self.unsupported(
-                    path.span,
-                    "a path variable over more than one relationship",
-                    "Trail names the path of one hop: `hop a REL*1..3 b path p`",
-                ));
+            if let Some((inner, filter, range)) = path.repeat {
+                let mut ends = path.nodes.into_iter().map(|mut n| {
+                    self.bound.extend(n.var.clone());
+                    NodeSpec {
+                        var: n.var.as_deref().map(id),
+                        labels: n.labels.drain(..).map(|l| id(&l)).collect(),
+                        props: std::mem::take(&mut n.props),
+                        span,
+                    }
+                });
+                let (from, to) = (ends.next(), ends.next());
+                let mut inner = *inner;
+                let mut inner_conds: Vec<Expr> = inner
+                    .nodes
+                    .iter_mut()
+                    .filter_map(|n| n.cond.take())
+                    .collect();
+                let mut body =
+                    self.chain(inner.nodes, inner.rels, false, None, span, &mut inner_conds);
+                inner_conds.extend(filter);
+                if let Some(expr) = inner_conds
+                    .into_iter()
+                    .reduce(|a, b| binary(BinOp::And, a, b))
+                {
+                    body.push(Clause::Where { expr, span });
+                }
+                self.bound.extend(path.var.clone());
+                out.push(Clause::Repeat(Repeat {
+                    optional,
+                    from: from.expect("a repeated pattern has two ends"),
+                    to: to.expect("a repeated pattern has two ends"),
+                    range,
+                    body,
+                    path: path.var.as_deref().map(id),
+                    span,
+                }));
+                continue;
+            }
+            if chained {
+                let Path {
+                    var,
+                    mut nodes,
+                    mut rels,
+                    ..
+                } = path;
+                let usable = |n: &Node, bound: &HashSet<String>| {
+                    n.var.as_ref().is_some_and(|v| bound.contains(v))
+                        || !n.labels.is_empty()
+                        || !n.props.is_empty()
+                };
+                // A join starts at a node that is bound or described.
+                let last = nodes.len() - 1;
+                if !usable(&nodes[0], &self.bound) {
+                    if usable(&nodes[last], &self.bound) && var.is_none() {
+                        nodes.reverse();
+                        rels.reverse();
+                        for rel in &mut rels {
+                            rel.dir = match rel.dir {
+                                Dir::Out => Dir::In,
+                                Dir::In => Dir::Out,
+                                Dir::Any => Dir::Any,
+                            };
+                        }
+                    } else if !optional {
+                        let name = match nodes[0].var.clone() {
+                            Some(name) => name,
+                            None => self.fresh("n"),
+                        };
+                        nodes[0].var = Some(name.clone());
+                        self.bound.insert(name.clone());
+                        out.push(Clause::Find(Find {
+                            optional: false,
+                            var: id(&name),
+                            labels: Vec::new(),
+                            any_label: false,
+                            props: Vec::new(),
+                            span,
+                        }));
+                    } else {
+                        return Err(self.unsupported(
+                            span,
+                            "an optional pattern of several steps that starts at an unlabelled new node",
+                            "give the first node of the pattern a label",
+                        ));
+                    }
+                }
+                out.extend(self.chain(nodes, rels, optional, var.as_deref(), span, &mut conds));
+                self.bound.extend(var);
+                continue;
             }
             if path.shortest != Shortest::No && !single {
                 return Err(self.unsupported(
@@ -840,14 +1131,22 @@ impl Cypher<'_> {
             };
             let labels = std::mem::take(&mut nodes[start].labels);
             let props = std::mem::take(&mut nodes[start].props);
+            let any_label = nodes[start].any_label;
             if self.bound.contains(&start_name) {
-                Self::node_conds(&start_name, &labels, props, &mut conds);
+                let mut again = Node {
+                    labels,
+                    any_label,
+                    props,
+                    ..Node::default()
+                };
+                Self::node_conds(&start_name, &mut again, &mut conds);
             } else {
                 self.bound.insert(start_name.clone());
                 out.push(Clause::Find(Find {
                     optional,
                     var: id(&start_name),
                     labels: labels.iter().map(|l| id(l)).collect(),
+                    any_label,
                     props: Vec::new(),
                     span,
                 }));
@@ -871,20 +1170,12 @@ impl Cypher<'_> {
                 }
                 let to_name = to_node.var.clone();
                 let to_labels = std::mem::take(&mut to_node.labels);
+                let to_any_label = to_node.any_label;
                 let to_props = std::mem::take(&mut to_node.props);
 
                 let mut rel_var = rel.var.clone();
-                if !rel.props.is_empty() {
-                    if rel.range.is_some() {
-                        return Err(self.unsupported(
-                            span,
-                            "properties on a variable-length relationship",
-                            "name it and filter: `hop a REL as rs *1..3 b` then `where all(r in rs where r.prop = value)`",
-                        ));
-                    }
-                    if rel_var.is_none() {
-                        rel_var = Some(self.fresh("r"));
-                    }
+                if !rel.props.is_empty() && rel_var.is_none() {
+                    rel_var = Some(self.fresh("r"));
                 }
                 let dir = match (rel.dir, flipped) {
                     (Dir::Out, true) => Dir::In,
@@ -901,20 +1192,23 @@ impl Cypher<'_> {
                     shortest,
                     from: id(&from_name),
                     from_labels: Vec::new(),
+                    from_any_label: false,
                     from_props: Vec::new(),
+                    chain: false,
                     dir: Some(dir),
                     types,
                     rel_var: rel_var.as_deref().map(id),
                     range: rel.range,
                     to: to_name.as_deref().map(id),
                     to_labels: to_labels.iter().map(|l| id(l)).collect(),
+                    to_any_label,
                     to_props: Vec::new(),
                     path: path_var.as_deref().map(id),
                     span,
                 }));
                 if let Some(name) = &rel_var {
                     self.bound.insert(name.clone());
-                    Self::prop_conds(name, rel.props, &mut conds);
+                    self.rel_conds(name, rel.range.is_some(), rel.props, &mut conds);
                 }
                 if let Some(name) = &to_name {
                     self.bound.insert(name.clone());
@@ -926,11 +1220,15 @@ impl Cypher<'_> {
             }
         }
 
-        if optional && out.len() - first != 1 {
+        let steps = out[first..]
+            .iter()
+            .filter(|c| !matches!(c, Clause::Hop(h) if h.chain))
+            .count();
+        if optional && steps != 1 {
             return Err(self.unsupported(
                 span,
-                "an OPTIONAL MATCH that needs more than one step",
-                "Trail's `optional hop` is one step; a longer optional pattern would match piece by piece, which is not the same thing",
+                "an OPTIONAL MATCH of several patterns",
+                "Trail's `left join` is one chain; separate optional patterns would match piece by piece, which is not the same thing",
             ));
         }
         conds.extend(filter);
@@ -995,15 +1293,31 @@ impl Cypher<'_> {
                 return Err(self.expected("a direction (`->` or `<-`) on a created relationship"));
             }
         };
-        let name = |n: &Node| n.var.clone().unwrap_or_default();
         if let Some(var) = &rel.var {
             self.bound.insert(var.clone());
         }
+        // An end that is not bound yet is created with the relationship.
+        let mut end = |n: &Node| {
+            let known = n
+                .var
+                .as_ref()
+                .is_some_and(|v| !self.bound.insert(v.clone()));
+            NodeSpec {
+                var: n.var.as_deref().map(id),
+                labels: if known {
+                    Vec::new()
+                } else {
+                    n.labels.iter().map(|l| id(l)).collect()
+                },
+                props: if known { Vec::new() } else { n.props.clone() },
+                span,
+            }
+        };
         Ok(Link {
-            from: id(&name(from)),
+            from: end(from),
             ty: id(ty),
             rel_var: rel.var.as_deref().map(id),
-            to: id(&name(to)),
+            to: end(to),
             props: rel.props,
             span,
         })
@@ -1026,16 +1340,18 @@ impl Cypher<'_> {
                 span,
             })
         } else {
-            let ends_bound = path.nodes.iter().all(|n| {
-                n.var.as_ref().is_some_and(|v| self.bound.contains(v))
-                    && n.labels.is_empty()
-                    && n.props.is_empty()
+            // A bound end written with a label is an error in Cypher; a
+            // new end without one cannot be told from a bound name.
+            let clear = path.nodes.iter().all(|n| {
+                let bound = n.var.as_ref().is_some_and(|v| self.bound.contains(v));
+                let described = !n.labels.is_empty() || !n.props.is_empty();
+                bound != described || (n.var.is_none() && !described)
             });
-            if path.rels.len() != 1 || !ends_bound {
+            if path.rels.len() != 1 || !clear {
                 return Err(self.unsupported(
                     path.span,
-                    "MERGE of a pattern that includes new nodes",
-                    "merge each node first, then the relationship: `merge a: A {..}`, `merge b: B {..}`, `merge link a REL b`",
+                    "MERGE of this pattern",
+                    "Trail merges one relationship, whose new ends carry a label: `merge link a REL b: B {..}`",
                 ));
             }
             let rel = path.rels.remove(0);
@@ -1384,18 +1700,24 @@ impl Cypher<'_> {
             _ => return Ok(lhs),
         };
         self.bump();
-        let rhs = self.additive()?;
-        if matches!(
-            self.peek(),
-            Tok::Eq | Tok::Ne | Tok::Lt | Tok::Le | Tok::Gt | Tok::Ge
-        ) {
-            return Err(self.unsupported(
-                self.span(),
-                "a chained comparison (`a < b < c`)",
-                "write it as two comparisons joined with AND",
-            ));
+        let mut rhs = self.additive()?;
+        let mut all = binary(op, lhs, rhs.clone());
+        // `a < b <= c` is `a < b AND b <= c`.
+        loop {
+            let op = match self.peek() {
+                Tok::Eq => BinOp::Eq,
+                Tok::Ne => BinOp::Ne,
+                Tok::Lt => BinOp::Lt,
+                Tok::Le => BinOp::Le,
+                Tok::Gt => BinOp::Gt,
+                Tok::Ge => BinOp::Ge,
+                _ => return Ok(all),
+            };
+            self.bump();
+            let next = self.additive()?;
+            all = binary(BinOp::And, all, binary(op, rhs, next.clone()));
+            rhs = next;
         }
-        Ok(binary(op, lhs, rhs))
     }
 
     fn additive(&mut self) -> Res<Expr> {

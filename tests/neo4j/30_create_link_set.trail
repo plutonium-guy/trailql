@@ -1,6 +1,6 @@
 create p: Person {name: "New Actor", born: 1990}
-find m: Movie
+from m: Movie
 where m.title = "Cast Away"
-link p ACTED_IN as r m {roles: ["Wilson"]}
+link p ACTED_IN m {roles: ["Wilson"]} as r
 set m.tagline = "At the edge of the world"
-return p.name, r.roles, m.tagline
+select p.name, r.roles, m.tagline

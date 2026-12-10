@@ -1,0 +1,8 @@
+# A referral chain in which nobody joined before the one who referred them.
+from a: Customer {name: "Ana"}
+repeat a to b *1..3 (
+  join x REFERRED y
+  where y.joined >= x.joined
+) path p
+select b.name, length(p) as hops
+order by hops, b.name

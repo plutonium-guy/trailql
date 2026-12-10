@@ -1,5 +1,5 @@
-find p: Person
+from p: Person
 where p is not Actor and p.born > 1955
-hop p ACTED_IN|DIRECTED as r m
+join p ACTED_IN|DIRECTED m as r
 where r is ACTED_IN and m is Movie
-return distinct p.name
+select distinct p.name

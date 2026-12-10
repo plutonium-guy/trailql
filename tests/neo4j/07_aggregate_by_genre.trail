@@ -1,6 +1,6 @@
-find g: Genre
-hop g IN_GENRE m
-hop m ACTED_IN p
-keep g, count(distinct p) as actors, collect(distinct m.title) as titles
-return g.name, actors, size(titles) as movies
-sort g.name
+from g: Genre
+join g IN_GENRE m
+join m ACTED_IN p
+select g, count(distinct p) as actors, collect(distinct m.title) as titles
+select g.name, actors, size(titles) as movies
+order by g.name

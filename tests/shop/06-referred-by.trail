@@ -1,4 +1,4 @@
-find c: Customer
-optional hop c in REFERRED r
-return c.name, r.name
-sort c.name
+from c: Customer
+left join c in REFERRED r
+select c.name, r.name
+order by c.name

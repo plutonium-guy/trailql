@@ -1,4 +1,4 @@
-find o: Order
-hop o CONTAINS as line p
-return o.id, sum(line.quantity * p.price) as total
-sort o.id
+from o: Order
+join o CONTAINS p as line
+select o.id, sum(line.quantity * p.price) as total
+order by o.id

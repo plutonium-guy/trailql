@@ -1,3 +1,5 @@
-find p: Person where p.name = "Tom Hanks"
-optional find g: Genre where g.name = "Horror"
-return p.name, g.name
+from p: Person
+where p.name = "Tom Hanks"
+left join g: Genre
+where g.name = "Horror"
+select p.name, g.name

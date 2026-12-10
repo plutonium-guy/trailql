@@ -1,6 +1,7 @@
-# A shortest hop with no path name still has to be valid Cypher.
-find a: Person where a.name = "Gary Sinise"
-shortest hop a out FOLLOWS b
-where b != a
-return b.name
-sort b.name
+# A shortest join with no path name still has to be valid Cypher.
+from a: Person
+where a.name = "Gary Sinise"
+shortest join a out FOLLOWS b
+where b <> a
+select b.name
+order by b.name

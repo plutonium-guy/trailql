@@ -1,5 +1,5 @@
-find c: Customer {city: "Berlin"}
-hop c PLACED o
-hop o CONTAINS as line p
-return c.name, p.name, line.quantity
-sort c.name, p.name
+from c: Customer {city: "Berlin"}
+join c PLACED o
+join o CONTAINS p as line
+select c.name, p.name, line.quantity
+order by c.name, p.name

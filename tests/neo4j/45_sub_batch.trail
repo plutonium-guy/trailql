@@ -1,4 +1,6 @@
 # A write committed in batches of three rows.
-find p: Person
-sub ( set p.born = p.born + 1 ) batch 3
-return sum(p.born) as total
+from p: Person
+sub (
+  set p.born = p.born + 1
+) batch 3
+select sum(p.born) as total

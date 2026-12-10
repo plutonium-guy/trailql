@@ -26,33 +26,43 @@ const EXAMPLES = [
     name: "Trail: who directed films an actor played in",
     side: "trail",
     schema: MOVIES,
-    text: `find actor: Person {name: $name}
-hop actor ACTED_IN film
-hop film DIRECTED director
+    text: `from actor: Person {name: $name}
+join actor ACTED_IN film DIRECTED director
 where film.released >= 1990
-return director.name as director, count(film) as films
-sort films desc
+select director.name as director, count(film) as films
+having films >= 2
+order by films desc
 limit 10`,
+  },
+  {
+    name: "Trail: written in SQL order",
+    side: "trail",
+    schema: MOVIES,
+    text: `select g.name, count(m) as movies
+from m: Movie
+join m IN_GENRE g
+where m.released between 1990 and 1999
+group by g.name
+order by movies desc`,
   },
   {
     name: "Trail: people with no films, and who they follow",
     side: "trail",
     schema: MOVIES,
-    text: `find p: Person
-where not exists(hop p ACTED_IN _)
-return p.name, collect(hop p out FOLLOWS f return f.name) as follows`,
+    text: `from p: Person
+where not exists(join p ACTED_IN _)
+select p.name, collect(join p out FOLLOWS f select f.name) as follows`,
   },
   {
     name: "Trail: add a person and a role (changes data)",
     side: "trail",
     schema: MOVIES,
     allow: ["write"],
-    text: `find m: Movie
-where m.title = "The Matrix"
+    text: `from m: Movie {title: "The Matrix"}
 merge p: Person {name: "Carrie-Anne Moss"}
   on create set p.born = 1967
 merge link p ACTED_IN m {roles: ["Trinity"]}
-return p.name, m.title`,
+select p.name, m.title`,
   },
   {
     name: "Cypher: co-actors of an actor",
@@ -73,8 +83,16 @@ RETURN length(p) AS steps, [n IN nodes(p) | n.name] AS names`,
     name: "Cypher: one that Trail refuses, with the reason",
     side: "cypher",
     text: `MATCH (p:Person)
+OPTIONAL MATCH (p)-[:ACTED_IN]->(m), (p)-[:DIRECTED]->(d)
+RETURN p.name, m.title, d.title`,
+  },
+  {
+    name: "Cypher: optional chain and a quantified path",
+    side: "cypher",
+    text: `MATCH (p:Person {name: $name})
 OPTIONAL MATCH (p)-[:ACTED_IN]->(m)<-[:DIRECTED]-(d)
-RETURN p.name, d.name`,
+MATCH (p) ((x)-[:FOLLOWS]->(y) WHERE y.born >= x.born){1,3} (q)
+RETURN p.name, d.name, q.name`,
   },
 ];
 

@@ -1,4 +1,4 @@
-find a: Customer {name: "Dev"}
-find b: Customer {name: "Eli"}
-shortest hop a any REFERRED b path p
-return length(p), [n in nodes(p) | n.name] as names
+from a: Customer {name: "Dev"}
+from b: Customer {name: "Eli"}
+shortest join a any REFERRED b path p
+select length(p), [n in nodes(p) | n.name] as names

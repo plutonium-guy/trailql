@@ -1,7 +1,7 @@
-find top: Category {name: "Electronics"}
-hop sub SUBCATEGORY_OF top
-hop p IN_CATEGORY sub
-keep sub, p
-sort p.name
-return sub.name, collect(p.name) as products
-sort sub.name
+from top: Category {name: "Electronics"}
+join sub SUBCATEGORY_OF top
+join p IN_CATEGORY sub
+select sub, p
+order by p.name
+select sub.name, collect(p.name) as products
+order by sub.name

@@ -1,5 +1,4 @@
-find p: Person
+from p: Person
 where p is Actor
-return p.name,
-  collect(hop p ACTED_IN m where m.released > 1994 return m.title sort m.title) as titles
-sort p.name
+select p.name, collect(join p ACTED_IN m where m.released > 1994 select m.title order by m.title) as titles
+order by p.name

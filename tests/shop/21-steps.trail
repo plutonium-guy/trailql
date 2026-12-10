@@ -1,0 +1,8 @@
+# A select that is not last is a step; the where after it filters the step.
+from c: Customer
+join c PLACED o
+select c, count(o) as orders
+where orders >= 1
+left join c WROTE r
+select c.name, orders, count(r) as reviews
+order by c.name

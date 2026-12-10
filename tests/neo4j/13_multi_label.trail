@@ -1,4 +1,4 @@
 # Nodes carrying two labels; label tests in where; a property from the second label.
-find p: Person & Actor
-return p.name, p.awards
-sort p.name
+from p: Person & Actor
+select p.name, p.awards
+order by p.name

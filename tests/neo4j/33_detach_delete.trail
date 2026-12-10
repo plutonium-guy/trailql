@@ -1,8 +1,8 @@
-find g: Genre
+from g: Genre
 where g.name = "Romance"
 detach delete g
-keep count(*) as gone
-find m: Movie
-optional hop m IN_GENRE x
-return gone, m.title, x.name
-sort m.title
+select count(*) as gone
+from m: Movie
+left join m IN_GENRE x
+select gone, m.title, x.name
+order by m.title

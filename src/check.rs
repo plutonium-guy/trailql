@@ -63,7 +63,7 @@ impl Checked {
     }
 }
 
-const AGGREGATES: &[&str] = &[
+pub(crate) const AGGREGATES: &[&str] = &[
     "count",
     "sum",
     "avg",
@@ -312,6 +312,8 @@ pub fn check(
         scope: Scope::new(),
         sort_scope: Scope::new(),
         phase: Phase::Start,
+        last_to: Vec::new(),
+        in_repeat: false,
     };
     let returns: Vec<Option<&Projection>> = query.parts.iter().map(|p| cx.part(p)).collect();
     let checked = Checked {
@@ -382,6 +384,11 @@ struct Checker<'a> {
     /// What `sort` may refer to: the projected names plus what came before.
     sort_scope: Scope,
     phase: Phase,
+    /// The labels of the node the last `join` ended at, for a chained step
+    /// that continues from it without a name.
+    last_to: Vec<String>,
+    /// Inside `repeat (...)`, where the first `join` starts from a new name.
+    in_repeat: bool,
 }
 
 impl Checker<'_> {
@@ -399,7 +406,7 @@ impl Checker<'_> {
         if returned.is_none() && !wrote && !complete_without_return {
             self.errs.push(
                 Diagnostic::new("E211", part.end, "query never returns anything")
-                    .hint("end the query with `return ...`"),
+                    .hint("end the query with `select ...`"),
             );
         }
         returned
@@ -410,8 +417,11 @@ impl Checker<'_> {
     fn run<'q>(&mut self, clauses: &'q [Clause]) -> (Option<&'q Projection>, bool) {
         let mut returned = None;
         let mut wrote = false;
+        // The projection a `group by` straight after it would describe.
+        let mut grouped: Option<&Projection> = None;
 
         for clause in clauses {
+            let projection = std::mem::take(&mut grouped);
             if self.scope.is_empty() {
                 self.empty_before.insert(clause.span().start);
             }
@@ -428,7 +438,7 @@ impl Checker<'_> {
                     match self.phase {
                         Phase::Start => self.errs.push(
                             Diagnostic::new("E210", *span, "`where` has nothing to filter yet")
-                                .hint("start with `find x: Label`"),
+                                .hint("start with `from x: Label`"),
                         ),
                         Phase::Projected { returned: true, .. } => {
                             self.after_return("where", *span)
@@ -439,23 +449,59 @@ impl Checker<'_> {
                 }
                 Clause::Keep(p) => {
                     if matches!(self.phase, Phase::Projected { returned: true, .. }) {
-                        self.after_return("keep", p.span);
+                        self.after_return("select", p.span);
                     }
                     self.project(p, true);
                     self.phase = Phase::Projected {
                         returned: false,
                         tail: 0,
                     };
+                    grouped = Some(p);
+                }
+                Clause::GroupBy { exprs, span } => match projection {
+                    Some(p) => self.group_by(p, exprs, *span),
+                    None => self.errs.push(
+                        Diagnostic::new(
+                            "E210",
+                            *span,
+                            "`group by` must directly follow `select`",
+                        )
+                        .hint("rows are grouped by the values in `select` that are not aggregates; `group by` is optional"),
+                    ),
+                },
+                Clause::Having { expr, span } => {
+                    match self.phase {
+                        Phase::Projected { tail: 0, .. } => {}
+                        Phase::Projected { .. } => self.errs.push(Diagnostic::new(
+                            "E210",
+                            *span,
+                            "`having` must come before `order by`, `offset` and `limit`",
+                        )),
+                        _ => self.errs.push(
+                            Diagnostic::new("E210", *span, "`having` must follow `select`")
+                                .hint("to filter rows before they are selected, use `where`"),
+                        ),
+                    }
+                    let scope = match self.phase {
+                        Phase::Projected { .. } => self.sort_scope.clone(),
+                        _ => self.scope.clone(),
+                    };
+                    self.expr(expr, &scope, true);
+                }
+                Clause::Repeat(r) => {
+                    self.open(clause);
+                    self.repeat(r);
                 }
                 Clause::Return(p) => {
                     if returned.is_some() {
                         self.errs.push(
-                            Diagnostic::new("E210", p.span, "a query has only one `return`").hint(
-                                "use `keep` for intermediate results and `return` once, last; to combine two queries use `union`",
+                            Diagnostic::new("E210", p.span, "a query returns once").hint(
+                                "`return` ends a query; to carry values forward use `select`, and to combine two queries use `union`",
                             ),
                         );
                     }
                     returned = Some(p);
+                    grouped = Some(p);
                     self.project(p, false);
                     self.phase = Phase::Projected {
                         returned: true,
@@ -463,7 +509,7 @@ impl Checker<'_> {
                     };
                 }
                 Clause::Sort { keys, span } => {
-                    self.tail("sort", 1, *span);
+                    self.tail("order by", 1, *span);
                     // A misplaced `sort` is already reported; check its names
                     // against what is visible here rather than add noise.
                     let scope = match self.phase {
@@ -475,8 +521,8 @@ impl Checker<'_> {
                     }
                 }
                 Clause::Skip { expr, span } => {
-                    self.tail("skip", 2, *span);
-                    self.count_expr("skip", expr);
+                    self.tail("offset", 2, *span);
+                    self.count_expr("offset", expr);
                 }
                 Clause::Limit { expr, span } => {
                     self.tail("limit", 3, *span);
@@ -575,7 +621,7 @@ impl Checker<'_> {
                                     part.end,
                                     "this `sub` neither returns nor writes anything",
                                 )
-                                .hint("end it with `return ... as name`"),
+                                .hint("end it with `select ... as name`"),
                             ),
                             _ => {}
                         }
@@ -708,9 +754,9 @@ impl Checker<'_> {
             Diagnostic::new(
                 "E210",
                 span,
-                format!("`{what}` cannot come after `return`"),
+                format!("`{what}` cannot come after the result"),
             )
-            .hint("only `sort`, `skip` and `limit` may follow `return`; to keep working with results, use `keep` instead and `return` at the end"),
+            .hint("only `having`, `order by`, `offset` and `limit` may follow the final `select`"),
         );
     }
 
@@ -742,7 +788,7 @@ impl Checker<'_> {
     }
 
     fn tail(&mut self, what: &str, rank: u8, span: Span) {
-        const NAMES: [&str; 4] = ["", "sort", "skip", "limit"];
+        const NAMES: [&str; 4] = ["", "order by", "offset", "limit"];
         match self.phase {
             Phase::Projected { returned, tail } if tail < rank => {
                 self.phase = Phase::Projected {
@@ -761,15 +807,11 @@ impl Checker<'_> {
                     span,
                     format!("`{what}` must come before `{}`", NAMES[tail as usize]),
                 )
-                .hint("the order is `sort`, then `skip`, then `limit`"),
+                .hint("the order is `order by`, then `offset` / `limit`"),
             ),
             _ => self.errs.push(
-                Diagnostic::new(
-                    "E210",
-                    span,
-                    format!("`{what}` must directly follow `return` or `keep`"),
-                )
-                .hint(format!("move `{what}` after the `return` line")),
+                Diagnostic::new("E210", span, format!("`{what}` must follow `select`"))
+                    .hint(format!("move `{what}` after the `select` line")),
             ),
         }
     }
@@ -874,7 +916,7 @@ impl Checker<'_> {
                 .flatten();
             let hint = match on_edge {
                 Some(edge) => format!(
-                    "`{0}` belongs to the `{1}` relationship; name it (`hop a {1} as r b`) and use `r.{0}`",
+                    "`{0}` belongs to the `{1}` relationship; name it (`join a {1} b as r`) and use `r.{0}`",
                     prop.name, edge.ty
                 ),
                 None => suggest(&prop.name, known.iter().copied()).unwrap_or_else(|| {
@@ -908,7 +950,7 @@ impl Checker<'_> {
                     var.span,
                     format!("`{}` is already defined", var.name),
                 )
-                .hint("pick a new name, or use `hop` / `where` to constrain the existing one"),
+                .hint("pick a new name, or use `join` / `where` to constrain the existing one"),
             );
         } else {
             self.scope.insert(var.name.clone(), kind);
@@ -923,7 +965,7 @@ impl Checker<'_> {
         let hint = self
             .bare_property(&var.name, &self.scope)
             .or_else(|| suggest(&var.name, self.scope.keys().map(String::as_str)))
-            .unwrap_or_else(|| format!("bind it first with `find {}: Label`", var.name));
+            .unwrap_or_else(|| format!("bind it first with `from {}: Label`", var.name));
         self.errs.push(
             Diagnostic::new("E201", var.span, format!("`{}` is not defined", var.name)).hint(hint),
         );
@@ -953,7 +995,7 @@ impl Checker<'_> {
         }
         let edge = schema.edges.iter().find(|e| e.props.contains_key(name))?;
         Some(format!(
-            "`{name}` is a property of the `{0}` relationship; name it (`hop a {0} as r b`) and use `r.{name}`",
+            "`{name}` is a property of the `{0}` relationship; name it (`join a {0} b as r`) and use `r.{name}`",
             edge.ty
         ))
     }
@@ -973,8 +1015,15 @@ impl Checker<'_> {
         }
     }
 
+    /// The labels a node is known to carry. With `A | B` it has one of
+    /// them, and which is not known.
+    fn written_labels(&mut self, labels: &[Ident], any: bool) -> (Vec<String>, bool) {
+        let (known, ok) = self.known_labels(labels);
+        if any { (Vec::new(), ok) } else { (known, ok) }
+    }
+
     fn find(&mut self, f: &Find) {
-        let (labels, _) = self.known_labels(&f.labels);
+        let (labels, _) = self.written_labels(&f.labels, f.any_label);
         let kind = Kind::Node(labels);
         // The filter may not refer to the node it is filtering.
         self.props(&kind, &f.props);
@@ -982,7 +1031,9 @@ impl Checker<'_> {
     }
 
     fn hop(&mut self, h: &Hop) {
-        let (written_from, from_ok) = self.known_labels(&h.from_labels);
+        let (written_from, from_ok) = self.written_labels(&h.from_labels, h.from_any_label);
+        // A chained step that continues from a node without a name.
+        let anonymous = h.chain && h.from.name == "_";
         // `hop d DIRECTED m` where only `m` exists: the hop arrives at a
         // bound node and binds its start. Read the same way round as any
         // other hop; `d` is simply the new name.
@@ -994,12 +1045,12 @@ impl Checker<'_> {
         // more likely a typo, so that stays an error.
         let declared = !h.from_labels.is_empty() || !h.from_props.is_empty();
         let unknown = !self.scope.contains_key(&h.from.name);
-        let new_from = unknown && (target_bound || declared);
+        let new_from = unknown && (target_bound || declared || anonymous || self.in_repeat);
         if unknown && !new_from {
             let hint = suggest(&h.from.name, self.scope.keys().map(String::as_str)).map_or_else(
                 || {
                     format!(
-                        "give it a label to start here (`hop {}: Label ...`), or bind it first with `find`",
+                        "give it a label to start here (`join {0}: Label ...`), or bind it first with `from {0}: Label`",
                         h.from.name
                     )
                 },
@@ -1014,12 +1065,14 @@ impl Checker<'_> {
                 .hint(hint),
             );
         }
-        let from = if new_from {
+        let from = if anonymous {
+            Some(self.last_to.clone())
+        } else if new_from {
             Some(written_from.clone())
         } else if unknown {
             None
         } else {
-            self.node_labels(&h.from, "nothing can hop from it")
+            self.node_labels(&h.from, "nothing can join from it")
         };
         let mut sound = from.is_some() && from_ok;
         let mut from = from.unwrap_or_default();
@@ -1034,7 +1087,7 @@ impl Checker<'_> {
         }
         let types_known = sound;
 
-        let (mut to_labels, labels_ok) = self.known_labels(&h.to_labels);
+        let (mut to_labels, labels_ok) = self.written_labels(&h.to_labels, h.to_any_label);
         sound &= labels_ok;
 
         // An existing target makes this hop a join back onto a bound node.
@@ -1060,7 +1113,7 @@ impl Checker<'_> {
                                 written.name
                             ),
                         ).hint(format!(
-                            "a label describes the name just before it; to label the start of the hop write `hop {}: {} ...`",
+                            "a label describes the name just before it; to label the start of the join write `join {}: {} ...`",
                             h.from.name, written.name
                         )));
                         sound = false;
@@ -1076,7 +1129,7 @@ impl Checker<'_> {
                 self.errs.push(Diagnostic::new(
                     "E215",
                     to.span,
-                    format!("`{}` is not a node, so nothing can hop to it", to.name),
+                    format!("`{}` is not a node, so nothing can join to it", to.name),
                 ));
                 sound = false;
             }
@@ -1095,8 +1148,10 @@ impl Checker<'_> {
                 };
                 from = self.infer_target(h, back, &to_labels);
             }
-            self.scope
-                .insert(h.from.name.clone(), Kind::Node(from.clone()));
+            if !anonymous {
+                self.scope
+                    .insert(h.from.name.clone(), Kind::Node(from.clone()));
+            }
         }
 
         if let Some(to) = &h.to
@@ -1107,7 +1162,10 @@ impl Checker<'_> {
             }
             self.scope
                 .insert(to.name.clone(), Kind::Node(to_labels.clone()));
+        } else if h.to.is_none() && to_labels.is_empty() {
+            to_labels = self.infer_target(h, dir, &from);
         }
+        self.last_to = to_labels.clone();
 
         self.props(&Kind::Node(from.clone()), &h.from_props);
         if !h.to_props.is_empty() {
@@ -1235,9 +1293,40 @@ impl Checker<'_> {
         }
     }
 
+    /// One end of a `link`: a node bound earlier, or (written with a label
+    /// or properties, or as `_`) one created along with the relationship.
+    fn link_end(&mut self, n: &NodeSpec, role: &str) -> Option<Vec<String>> {
+        match &n.var {
+            Some(var) if !n.declared() => self.node_labels(var, role),
+            _ => {
+                let (labels, _) = self.known_labels(&n.labels);
+                let kind = Kind::Node(labels.clone());
+                self.props(&kind, &n.props);
+                if let Some(var) = &n.var {
+                    if self.scope.contains_key(&var.name) {
+                        self.errs.push(
+                            Diagnostic::new(
+                                "E202",
+                                var.span,
+                                format!("`{}` is already defined", var.name),
+                            )
+                            .hint(format!(
+                                "a label or `{{...}}` here creates a new node; to link the existing one write just `{}`",
+                                var.name
+                            )),
+                        );
+                    } else {
+                        self.scope.insert(var.name.clone(), kind);
+                    }
+                }
+                Some(labels)
+            }
+        }
+    }
+
     fn link(&mut self, l: &Link) {
-        let from = self.node_labels(&l.from, "no relationship can start at it");
-        let to = self.node_labels(&l.to, "no relationship can end at it");
+        let from = self.link_end(&l.from, "no relationship can start at it");
+        let to = self.link_end(&l.to, "no relationship can end at it");
         let type_ok = self.type_known(&l.ty);
 
         if let (Some(schema), Some(from), Some(to), true) = (self.schema, &from, &to, type_ok) {
@@ -1259,7 +1348,9 @@ impl Checker<'_> {
                     )
                     .hint(format!(
                         "`link` creates first -> second; write `link {} {} {}`",
-                        l.to.name, l.ty.name, l.from.name
+                        l.to.var.as_ref().map_or("_", |v| &v.name),
+                        l.ty.name,
+                        l.from.var.as_ref().map_or("_", |v| &v.name)
                     )),
                 );
             } else if !forward {
@@ -1287,6 +1378,138 @@ impl Checker<'_> {
         self.props(&kind, &l.props);
         if let Some(var) = &l.rel_var {
             self.bind(var, kind);
+        }
+    }
+
+    /// `repeat a to b *1..3 ( join x R y where ... )`.
+    fn repeat(&mut self, r: &Repeat) {
+        let end = |cx: &mut Self, n: &NodeSpec| {
+            let (labels, _) = cx.known_labels(&n.labels);
+            let Some(var) = &n.var else {
+                cx.props(&Kind::Node(labels), &n.props);
+                return;
+            };
+            let kind = match cx.scope.get(&var.name).cloned() {
+                Some(Kind::Node(mut have)) => {
+                    have.extend(labels);
+                    Kind::Node(have)
+                }
+                Some(_) => {
+                    cx.errs.push(Diagnostic::new(
+                        "E215",
+                        var.span,
+                        format!("`{}` is not a node, so no path can end at it", var.name),
+                    ));
+                    return;
+                }
+                None => Kind::Node(labels),
+            };
+            cx.props(&kind, &n.props);
+            cx.scope.insert(var.name.clone(), kind);
+        };
+        end(self, &r.from);
+        end(self, &r.to);
+
+        let outer: HashSet<String> = self.scope.keys().cloned().collect();
+        let was = std::mem::replace(&mut self.in_repeat, true);
+        for clause in &r.body {
+            match clause {
+                Clause::Hop(h) => {
+                    if outer.contains(&h.from.name) && !h.chain {
+                        self.errs.push(
+                            Diagnostic::new(
+                                "E202",
+                                h.from.span,
+                                format!("`{}` is already defined outside `repeat`", h.from.name),
+                            )
+                            .hint("the names inside `repeat` are its own: each stands for one node per repetition"),
+                        );
+                    }
+                    self.hop(h);
+                }
+                Clause::Where { expr, .. } => self.expr_here(expr, false),
+                _ => {}
+            }
+        }
+        self.in_repeat = was;
+        // Outside the brackets each inner name is a list, one per repetition.
+        for (name, kind) in self.scope.iter_mut() {
+            if !outer.contains(name) {
+                *kind = Kind::Value;
+            }
+        }
+        if let Some(path) = &r.path {
+            self.bind(path, Kind::Value);
+        }
+    }
+
+    /// `group by` adds nothing: `select` already groups by each value in it
+    /// that is not an aggregate. Written out, it has to say the same.
+    fn group_by(&mut self, p: &Projection, keys: &[Expr], span: Span) {
+        if p.star {
+            return;
+        }
+        let aggregate = |e: &Expr| {
+            e.any(&|e| {
+                matches!(&e.kind, ExprKind::Call { name, .. }
+                    if AGGREGATES.contains(&name.name.to_lowercase().as_str()))
+            })
+        };
+        let plain: Vec<(String, Option<&str>)> = p
+            .items
+            .iter()
+            .filter(|item| !aggregate(&item.expr))
+            .map(|item| {
+                (
+                    crate::print::expr_text(&item.expr),
+                    item.alias.as_ref().map(|a| a.name.as_str()),
+                )
+            })
+            .collect();
+        let grouped = plain
+            .iter()
+            .map(|(text, _)| format!("`{text}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let keys: Vec<(String, Span)> = keys
+            .iter()
+            .map(|k| (crate::print::expr_text(k), k.span))
+            .collect();
+        for (key, at) in &keys {
+            if !plain
+                .iter()
+                .any(|(text, alias)| text == key || *alias == Some(key.as_str()))
+            {
+                self.errs.push(
+                    Diagnostic::new(
+                        "E224",
+                        *at,
+                        format!("`group by {key}`, but `{key}` is not a value in `select`"),
+                    )
+                    .hint(if plain.is_empty() {
+                        format!("`select` has only aggregates, so there is one group; to group by `{key}`, add it to `select`")
+                    } else {
+                        format!("rows are grouped by the values in `select` that are not aggregates (here {grouped}); to group by `{key}`, select it")
+                    }),
+                );
+            }
+        }
+        for (text, alias) in &plain {
+            if !keys
+                .iter()
+                .any(|(key, _)| key == text || Some(key.as_str()) == *alias)
+            {
+                self.errs.push(
+                    Diagnostic::new(
+                        "E224",
+                        span,
+                        format!("`group by` leaves out `{text}`, which `select` also groups by"),
+                    )
+                    .hint(format!(
+                        "rows are grouped by every value in `select` that is not an aggregate ({grouped}); list them all, or drop `group by`"
+                    )),
+                );
+            }
         }
     }
 
@@ -1339,7 +1562,7 @@ impl Checker<'_> {
                         Diagnostic::new("E213", item.expr.span, "this value needs a name")
                             .hint(match &item.expr.kind {
                                 ExprKind::Prop(_, prop) => format!(
-                                    "add `as {0}` after it, and use `{0}` from here on; after `keep`, only the kept names exist",
+                                    "add `as {0}` after it, and use `{0}` from here on; after a `select`, only the selected names exist",
                                     prop.name
                                 ),
                                 _ => "add `as some_name` after it".to_string(),
@@ -1447,7 +1670,7 @@ impl Checker<'_> {
                             format!("`{}` cannot be used here", name.name),
                         )
                         .hint(format!(
-                            "compute it first: `keep ..., {}(...) as n`, then use `n`",
+                            "compute it first: `select ..., {}(...) as n`, then use `n`",
                             name.name
                         )),
                     );
@@ -1601,9 +1824,9 @@ impl Checker<'_> {
                         Diagnostic::new(
                             "E101",
                             expr.span,
-                            "`collect(...)` must end with `return` of exactly one value",
+                            "`collect(...)` must end with `select` of exactly one value",
                         )
-                        .hint("for example `collect(hop p ACTED_IN m return m.title)`"),
+                        .hint("for example `collect(join p ACTED_IN m select m.title)`"),
                     );
                 }
                 self.scope = saved;

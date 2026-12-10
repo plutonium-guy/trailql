@@ -1,8 +1,8 @@
-find p: Person
-hop p out FOLLOWS as r q
+from p: Person
+join p out FOLLOWS q as r
 where q.name = "Tom Hanks"
 delete r
-keep count(*) as deleted
-find a: Person
-hop a out FOLLOWS b
-return deleted, count(*) as remaining
+select count(*) as deleted
+from a: Person
+join a out FOLLOWS b
+select deleted, count(*) as remaining

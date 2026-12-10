@@ -6,104 +6,131 @@
 use crate::check::Options;
 use crate::schema::{Props, Schema};
 
-const READ: &str = r#"You write graph queries in Trail, a small language that compiles to Cypher.
+const READ: &str = r#"You write graph queries in Trail. It reads like SQL, with one difference:
+a `join` follows a named relationship instead of matching keys. Trail compiles to Cypher.
 
 A query is a list of clauses, read top to bottom. Keywords are lowercase.
 
-  find p: Person                  bind a node variable (label optional)
-  hop p ACTED_IN m: Movie         follow a relationship from p to m
-  where m.released > 2000         filter (and, or, xor, not, parentheses)
-  each x in [1, 2, 3]             one row per list item
-  keep p, count(m) as n           carry values forward; aggregates group by the rest
-  return p.name, n                the result columns; exactly one, last
-  return distinct p.name          drop duplicate rows (also `keep distinct`)
-  sort n desc, p.name             after return or keep, or before return to order the
-                                  rows so far; `nulls first` / `nulls last`
-  skip 10
+  from p: Person                  bind a node variable to every Person
+  join p ACTED_IN m: Movie        follow a relationship from p to m
+  where m.released > 2000         filter (and, or, not, parentheses)
+  select p.name, count(m) as n    the result columns
+  order by n desc, p.name         also `nulls first` / `nulls last`
   limit 5
+  offset 10
 
-Hops
-  hop a REL b                     a -REL-> b, as it reads; if the schema only allows
+Select
+  `select` returns one row per match, exactly the columns listed, duplicates
+  included. `select distinct ...` drops duplicate rows.
+  With an aggregate in it, `select` groups by its other values, as if they
+  were listed in `group by`: `select p.name, count(m) as n` counts per name.
+  Filter the result with `having`:
+    select g.name, count(m) as n
+    having n > 10
+
+Steps
+  Most queries need one `select`, at the end. A `select` that is not last is
+  a step: only what it selects exists afterwards. Use one to aggregate and
+  then carry on:
+    from p: Person
+    join p ACTED_IN m
+    select p, count(m) as films   one row per person
+    where films >= 3              filters the step
+    join p DIRECTED d             continue from the people that are left
+    select p.name, films, count(d) as directed
+  `select *` keeps everything; `select *, expr as n` adds to it.
+
+Joins
+  join a REL b                    a -REL-> b, as it reads; if the schema only allows
                                   b -REL-> a, that is used instead
-  hop a out REL b                 force a -> b
-  hop a in REL b                  force a <- b
-  hop a any REL b                 either way
-  hop a REL|OTHER b               several relationship types
-  hop a out _ b                   any relationship type (direction required)
-  hop a REL as r b                name the relationship, then use r.prop
-                                  (`hop a REL b as r` means the same)
-  hop a REL*1..3 b                1 to 3 steps; also *2, *2.., *..3, *
-  hop a REL _: Label              target you do not need a name for
-  hop a REL*1..3 b path p         name the whole path: length(p), nodes(p)
-  shortest hop a out REL b path p     one shortest path (any length unless *..n given)
-  all shortest hop a any REL b path p every shortest path
-  optional hop a REL b            keep a even when there is no match
-  optional find g: Genre          same, for a node
-  hop a REL b                     where b already exists: a join, no new variable
-  hop d: Person DIRECTED m        where only m exists: d is the new node
-  hop p: Person ACTED_IN m        a hop may start the query when its start has a label
-  find p: Person {name: "Ann"}    {prop: value} after a name or label filters by equality;
-  hop p ACTED_IN m {released: 1999}   the same on either end of a hop
+  join a out REL b                force a -> b
+  join a in REL b                 force a <- b
+  join a any REL b                either way
+  join a REL b as r               name the relationship to use its properties: r.prop.
+                                  A property the schema lists on a relationship
+                                  belongs to r, never to a or b, and never stands alone.
+  join a REL _                    `_`: a target you do not need a name for
+  join a REL|OTHER b              several relationship types
+  join a out _ b                  any relationship type (direction required)
+  join a REL b                    where b already exists: no new variable, a must reach b
+  join d: Person DIRECTED m       where only m exists: d is the new node
+  join p: Person ACTED_IN m       a join may open the query when its start has a label
+  join a R1 b R2 c                a chain: one pattern, a to b to c; each step may have
+                                  its own direction: `join a R1 b in R2 c`
+  left join a REL b               keep a when nothing matches; b is then null
+  left join a R1 b R2 c           the whole chain matches, or none of it does
+  left join g: Genre {name: "x"}  the same, for a node on its own
+  from p: Person {name: "Ann"}    {prop: value} after a name or label filters by equality;
+  join p ACTED_IN m {released: 1999}  the same on either end of a join
+
+Paths
+  join a REL*1..3 b               1 to 3 steps; also *2, *2.., *..3, * (one or more)
+  join a REL*1..3 b path p        name the whole path: length(p), nodes(p), relationships(p)
+  shortest join a any REL b path p        one shortest path (any length unless *..n given)
+  all shortest join a any REL b path p    every shortest path
+  repeat a to b *1..3 (           a pattern of several steps, repeated end to end;
+    join x R1 y R2 z              x, y, z are new names, one node per repetition
+    where z.rank > x.rank         (outside the brackets they are lists)
+  ) path p
 
 Labels
-  find p: Person & Actor          a node with both labels
+  from p: Person & Actor          a node with both labels
+  from n: Person | Company        a node with either
   where p is Actor                label test; also `is not Actor`, and `r is REL`
 
 Values
-  42  3.5  "text"  true  false  null  [1, 2, 3]  {key: value}  $param
-  = != < <= > >=   + - * / % ^   and or xor not
-  in   not in   contains   starts with   ends with   matches (regex)
+  42  3.5  "text"  'text'  true  false  null  [1, 2, 3]  {key: value}  $param
+  = <> < <= > >=   + - * / % ^   and or xor not
+  in [1, 2]   not in   contains   starts with   ends with   matches (regex)
+  like "ab%"   between 1 and 5   in (1, 2)        accepted, as in SQL
   is null   is not null
   xs[0]  xs[-1]  xs[1..3]  xs[..2]  xs[2..]
   [x in xs where x > 1 | x * 2]           list comprehension
   any(x in xs where ...)                  also all, none, single
   case when a then b else c end           also: case x when 1 then "one" end
-  exists(hop p ACTED_IN m where m.released > 2000)    true if the pattern matches
-  count(hop p ACTED_IN _)                             how many times it matches
-  collect(hop p ACTED_IN m return m.title)            list of one value per match
+  exists(join p ACTED_IN m where m.released > 2000)   true if the pattern matches
+  count(join p ACTED_IN _)                            how many times it matches
+  collect(join p ACTED_IN m select m.title)           list of one value per match
   p {.name, .born, films: n}              map built from a node; `.*` for every property
   reduce(total = 0, x in xs | total + x)  fold a list
+  each x in [1, 2, 3]                     a clause: one row per list item
   functions as in Cypher: count(*), count(distinct x), sum, avg, min, max,
   collect, size, toLower, coalesce, date, point.distance, ...
 
 Subqueries
   sub (                           runs once per row; sees the outer variables
-    hop p ACTED_IN m
-    return count(m) as films      its return columns join the outer row
+    join p ACTED_IN m
+    select count(m) as films      its columns join the outer row
   )
-
-Combining
-  keep *                          keep everything in scope; `keep *, expr as n` adds to it
-  return *                        return everything in scope
   <query> union <query>           rows of both, duplicates removed; `union all` keeps them.
-                                  Every part ends in `return` with the same column names.
+                                  Every part ends in `select` with the same column names.
 
 Rules
-  - No arrows, no (x:Label) patterns, no semicolons.
-  - Every variable is bound by find, hop or each before use.
-  - A label goes right after the name it describes: `hop a: Person ACTED_IN m: Movie`.
-  - Aggregates never go in where. Compute with keep, then filter:
-      keep p, count(m) as n
-      where n > 3
-  - Every value in keep that is not a plain variable needs `as name`.
-  - Hops are matched independently, so a walk out and back (a to m to b)
-    can land on a again. Add `where b != a` when that is not wanted.
-  - Use only labels, relationship types and properties from the schema.
-  - Use $params for user-supplied values instead of pasting them in.
-  - Reserved words used as names need backticks: `end`, `set`, `case`.
+  - No arrows, no (x:Label) patterns, no `on` conditions, no semicolons.
+  - Every variable is bound by from, join or each before use.
+  - A label goes right after the name it describes: `join a: Person ACTED_IN m: Movie`.
+  - Aggregates never go in where. Use `having`, or a step and then `where`.
+  - Separate joins are matched independently, so a walk out and back (a to m to b)
+    can land on a again. Add `where b <> a` when that is not wanted.
+  - Use only labels, relationship types and properties from the schema, spelled
+    exactly as there. Property names differ between labels: look each one up.
+  - Reserved words used as names need backticks: `end`, `set`, `from`.
   - # starts a comment.
   - Function names and argument types are checked: "a" + 1 or p.name > 3 is an error.
 
-Example
-  find p: Person
-  where p.name = $actor
-  hop p ACTED_IN m: Movie
-  hop m in DIRECTED d: Person
-  keep d, count(m) as films
-  where films >= 2
-  return d.name, films
-  sort films desc
+Examples
+  from p: Person {name: $actor}
+  join p ACTED_IN m: Movie
+  join d: Person DIRECTED m
+  select d.name, count(m) as films
+  having films >= 2
+  order by films desc
   limit 5
+
+  from o: Order
+  join o CONTAINS p: Product as line        quantity is a property of CONTAINS
+  where line.quantity > 1
+  select o.id, p.name, line.quantity
 "#;
 
 const READ_ONLY: &str = "
@@ -114,7 +141,8 @@ const WRITE: &str = r#"
 Writing
   create p: Person {name: "Ann", born: 1990}    new node (`_` for no name)
   link a REL b                    new relationship, always a -> b
-  link a REL as r b {since: 2020} with a name and properties
+  link a REL b {since: 2020} as r with properties and a name
+  link a REL m: Movie {title: "X"}        an end with a label is created too
   merge p: Person {name: "Ann"}   find it or create it
     on create set p.born = 1990
     on match set p.seen = true
@@ -124,11 +152,11 @@ Writing
   delete r                        delete a relationship or an unconnected node
   detach delete p                 delete a node and its relationships
 
-  - `link` joins two variables that already exist; bind or create both first.
   - `link` does not infer direction: the first node is the start. Swap the
     names to point the other way.
-  - A query that writes does not need `return`.
-  - In create and merge, `{...}` sets properties; in find and hop it filters.
+  - A bare name in `link` is a node bound earlier; one with a label is new.
+  - A query that writes does not need `select`.
+  - In create, link and merge, `{...}` sets properties; in from and join it filters.
   foreach x in xs do ( set p.n = x )      run write clauses per list item
   sub ( ... ) batch 1000                  commit the subquery's writes every 1000 rows
 "#;
@@ -181,7 +209,7 @@ pub fn render(schema: Option<&Schema>, options: Options) -> String {
 
     let Some(schema) = schema else {
         out.push_str(
-            "\nNo schema is loaded: a hop reads left to right (a -REL-> b) unless it says `in` or `any`.\n",
+            "\nNo schema is loaded: a join reads left to right (a -REL-> b) unless it says `in` or `any`.\n",
         );
         return out;
     };

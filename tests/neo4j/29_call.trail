@@ -1,4 +1,4 @@
 call db.labels() yield label
-where label != "Actor"
-return label
-sort label
+where label <> "Actor"
+select label
+order by label

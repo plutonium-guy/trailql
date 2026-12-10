@@ -1,6 +1,6 @@
-find p: Product {name: "Headphones"}
-hop o: Order CONTAINS p
-hop o CONTAINS other
-where other != p
-return other.name, count(o) as times
-sort other.name
+from p: Product {name: "Headphones"}
+join o: Order CONTAINS p
+join o CONTAINS other
+where other <> p
+select other.name, count(o) as times
+order by other.name
