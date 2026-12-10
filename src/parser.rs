@@ -699,6 +699,16 @@ impl Parser<'_> {
                 None
             };
 
+            if *self.peek() == Tok::LParen
+                && matches!(self.nth(1), Tok::Ident(_))
+                && *self.nth(2) == Tok::Eq
+            {
+                // `join e: Employee REPORTS_TO(report=e, manager=m)`
+                let ty = &types[0].name;
+                return Err(self.unexpected("the variable to join to").hint(format!(
+                    "with named ends both nodes go inside the brackets and nothing comes before the type: `join {ty}(end=a: Label, end=b)`"
+                )));
+            }
             if matches!(self.peek(), Tok::Minus | Tok::Gt | Tok::LParen) {
                 return Err(self.unexpected("the variable to join to").hint(NO_ARROWS));
             }
@@ -806,6 +816,11 @@ impl Parser<'_> {
                 .hint("a relationship has two ends: `join REL(role=a, role=b)`"));
         }
         self.expect(Tok::RParen, "`)`")?;
+        // The length is also taken after the bracket, where it is often put.
+        let range = match range {
+            None if self.eat(&Tok::Star) => Some(self.range()?),
+            other => other,
+        };
         let rel_var = if self.eat_kw(Kw::As) {
             Some(self.ident("a name for the relationship")?)
         } else {

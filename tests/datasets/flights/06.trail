@@ -1,0 +1,4 @@
+from a: Airport
+where count(join a out ROUTE _) >= 200
+set a: Hub
+select count(*) as hubs

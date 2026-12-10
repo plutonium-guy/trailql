@@ -1,0 +1,3 @@
+load csv "file:///suppliers.csv" as row
+create s: Supplier {id: int(row.supplierID), name: row.companyName, country: row.country}
+select count(*) as n

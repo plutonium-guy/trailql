@@ -114,20 +114,21 @@ In the model evaluation that was the most common first-attempt error, and
 every repair chose `out`, which is also how a person reads the line. The
 rule was guarding against a mistake nobody made.
 
-That held for `FOLLOWS`, where "a follows b" is how anyone says it. It did
-not hold for `PARENT_OF` or `REPORTS_TO` between nodes of one label: in the
-55-label evaluation, flipped self-relationships were the errors the checker
-could not see, because both orders fit the schema. Asking for `out` or `in`
-again would not help; a writer who has the direction backwards types the
-wrong word with equal confidence. So the schema may name the two ends
+That leaves one thing the checker cannot see: a relationship between two
+nodes of one label (`PARENT_OF`, `REPORTS_TO`) written the wrong way round.
+Both orders fit the schema, and the wrong one returns rows that look right.
+This is a gap by construction, not one the evaluation showed: there, every
+such question was answered correctly without help (see "Named ends,
+measured" under Evaluation). Asking for `out` or `in` again would not close
+it; a writer who has the direction backwards types the wrong word with
+equal confidence. So the schema may name the two ends
 (`"roles": {"from": "parent", "to": "child"}`), and a join is then written
 `join PARENT_OF(parent=a, child=b)`, as keyword arguments are in Python.
 The writer states which node plays which part, which they know, and the
 compiler works out the arrow, which they did not. Where the ends are named,
-the bare form is refused (`E225`) with both readings in the hint. Where
-they are not, nothing changes. Whether this fixes the errors seen in the
-evaluation has not been measured: the evaluation schema has no names for
-its ends yet.
+the bare form is refused (`E225`), and the hint is the whole corrected line
+for each reading. Where they are not, nothing changes. Naming the ends is
+the schema author's choice, and it has a cost: see the measurement below.
 
 ### Several patterns as one
 
@@ -301,6 +302,7 @@ back, compiled again and must still produce the expected rows.
 | `src/print.rs` | Syntax tree to Trail text (formatter, converter output). |
 | `src/introspect.rs` | Rows from a live database to a schema (`trail schema`). |
 | `tests/docs.rs` | The README, the reference and the guide, checked against the compiler. |
+| `tests/datasets/` | Loaders and checks for two downloaded datasets (`scripts/dataset-test.sh`). |
 | `wasm/` | WebAssembly bindings (separate crate). |
 | `web/` | The browser converter: static page plus the built module. |
 | `tests/convert.rs` | Cypher to Trail tests. |
@@ -329,8 +331,16 @@ The library interface is `compile` / `compile_with` (Trail to Cypher),
   are compared there, not values. Without the switch 12 of the first 79
   were rejected.
 - Kuzu: see "One switch for another database" above.
-- `trail schema` has been run against one Neo4j 5 database (the shop
-  fixture, where it rebuilt the hand-written schema exactly). It reads
+- Real data: three datasets were loaded through Trail's own `load csv` and
+  queried, each answer checked against plain Python over the source files:
+  Netflix titles (16 queries), OpenFlights (17) and Northwind (16). The
+  first found two bugs, both fixed (a `where` after `left join` narrowed
+  the match instead of filtering rows; a join of several steps was checked
+  as if it were one). The other two found none. The last two are
+  `scripts/dataset-test.sh`; the Netflix file is not in the repository.
+- `trail schema` has been run against four Neo4j 5 databases (the shop
+  fixture, where it rebuilt the hand-written schema exactly, and the three
+  datasets above, one with nodes of two labels). It reads
   every relationship unless `--sample` is given, speaks only Neo4j's HTTP
   API, and sees only what the data contains: a label with no nodes, or a
   property no node has yet, is absent.
@@ -438,10 +448,53 @@ What this does and does not show:
 The earlier 34-question evaluation (`scripts/llm-eval.py`, small schemas,
 one trial) is kept but has not been rerun for 0.5.
 
+### Named ends, measured
+
+The 11 self-relationships of the evaluation schema were then given names
+for their ends, which makes the bare join an error on the ten questions
+that use one, and the Trail arm was run again (3 trials, 30 answers per
+model on those ten questions).
+
+| Run | Haiku: right | first try | rejections | Sonnet: right | first try | rejections |
+|---|---|---|---|---|---|---|
+| before (run 2) | 30 | 30 | 0 | 30 | 30 | 0 |
+| ends named (run 3) | 26 | 12 | 29 | 30 | 30 | 0 |
+| after the hint was fixed (run 4) | 30 | 21 | 10 | 30 | 30 | 0 |
+
+- There was nothing to gain here: before the change both models already
+  got every one of these questions right on the first try. The evaluation
+  cannot show the benefit of named ends, only their cost.
+- The cost fell on the weaker model. In run 3 Haiku wrote the bare join 18
+  times out of 30, and four answers never got past the checker. The cause
+  was the compiler: the hint named the ends but left out the length and
+  labels the writer had put on the line, and two natural spellings
+  (`join e: Employee REPORTS_TO(report=e, manager=m)`, and the length after
+  the bracket) got a generic syntax error. The hint now gives the whole
+  corrected line, the length is accepted in either place, the mixed form
+  gets its own message, and the schema text shows the form to write beside
+  each such relationship. In run 4 every answer was right again, but nine
+  of Haiku's thirty still needed a repair they did not need before.
+- Sonnet used the named form 27 and then 30 times out of 30, with no
+  rejections either time.
+- So: named ends guard against a mistake these models did not make on these
+  questions, at the price of extra repair rounds for the weaker one. They
+  are opt-in per relationship for that reason. A set of questions on which
+  models do flip such relationships would be needed to show a gain.
+
+Run 4 also had one wrong answer elsewhere (Sonnet, q38): `left join` then
+`where o.status <> "cancelled"`, which since 0.6 filters rows as it does in
+SQL and so dropped the customers with no orders. Under the old reading the
+same text was right. The other eight answers to that question across runs
+3 and 4 used the bracket form or `or o is null`. It is SQL's own classic
+mistake, now reproduced faithfully; the guide says so, and a check that
+points at it is a possible next step.
+
 ## Possible next steps
 
-- Names for the ends of the self-relationships in the evaluation schema,
-  and a rerun to see whether flipped directions go away.
+- Questions on which models do write a self-relationship backwards, to see
+  whether named ends earn their cost.
+- A hint when a `where` straight after a `left join` tests a property of
+  the optional side without `is null`: it turns the join into a plain one.
 - `trail schema` over Bolt and for Memgraph.
 - A harder evaluation: held-out questions, a schema with several
   self-relationships and same-named properties on node and relationship,

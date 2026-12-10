@@ -1,0 +1,1 @@
+create constraint country_name on Country (name) unique

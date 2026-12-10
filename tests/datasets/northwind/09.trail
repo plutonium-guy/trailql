@@ -1,0 +1,4 @@
+load csv "file:///products.csv" as row
+from c: Category {id: int(row.categoryID)}, s: Supplier {id: int(row.supplierID)}
+link c in IN_CATEGORY p: Product {id: int(row.productID), name: row.productName, price: float(row.unitPrice), stock: int(row.unitsInStock), discontinued: row.discontinued == "1"} SUPPLIED_BY s
+select count(*) as n

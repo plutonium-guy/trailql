@@ -336,6 +336,7 @@ pub fn check(
         phase: Phase::Start,
         last_to: Vec::new(),
         last_link: Vec::new(),
+        chain_ahead: false,
         in_repeat: false,
         rel_tests: HashSet::new(),
     };
@@ -415,6 +416,8 @@ struct Checker<'a> {
     last_to: Vec<String>,
     /// The same for `link`.
     last_link: Vec<String>,
+    /// The join being checked is the first step of a chain.
+    chain_ahead: bool,
     /// Inside `repeat (...)`, where the first `join` starts from a new name.
     in_repeat: bool,
     rel_tests: HashSet<usize>,
@@ -449,7 +452,8 @@ impl Checker<'_> {
         // The projection a `group by` straight after it would describe.
         let mut grouped: Option<&Projection> = None;
 
-        for clause in clauses {
+        for (at, clause) in clauses.iter().enumerate() {
+            self.chain_ahead = matches!(clauses.get(at + 1), Some(Clause::Hop(next)) if next.chain);
             let projection = std::mem::take(&mut grouped);
             if self.scope.is_empty() {
                 self.empty_before.insert(clause.span().start);
@@ -1506,13 +1510,30 @@ impl Checker<'_> {
                         edge.from, edge.to
                     ),
                 )
-                .hint(format!(
-                    "name the ends: `join {}`, or the other way round: `join {}` ({} -> {})",
-                    edge.role_form(&h.from.name, to_name).unwrap_or_default(),
-                    edge.role_form(to_name, &h.from.name).unwrap_or_default(),
-                    roles.from,
-                    roles.to
-                )),
+                .hint(if h.chain || self.chain_ahead || h.types.len() > 1 {
+                    format!(
+                        "say which way this step goes: `out {rel_text}` if `{}` is the {} and `{to_name}` the {}, `in {rel_text}` if the reverse",
+                        h.from.name, roles.from, roles.to
+                    )
+                } else {
+                    // The whole line, so nothing written has to be re-placed.
+                    let line = |a: &str, b: &str| {
+                        let named = |name: &str| Ident {
+                            name: name.to_string(),
+                            span: h.span,
+                        };
+                        crate::print::hop_text(&Hop {
+                            roles: Some((named(a), named(b))),
+                            dir: None,
+                            ..h.clone()
+                        })
+                    };
+                    format!(
+                        "replace the line with `{}` or, if it is the other way round, `{}`",
+                        line(&roles.from, &roles.to),
+                        line(&roles.to, &roles.from)
+                    )
+                }),
             );
             return Dir::Out;
         }

@@ -58,10 +58,13 @@ Joins
   join p: Person ACTED_IN m       a join may open the query when its start has a label
   join a R1 b R2 c                a chain: one pattern, a to b to c; each step may have
                                   its own direction: `join a R1 b in R2 c`
-  join REL(parent=a, child=b)     the ends by the names the schema gives them (see
-                                  "ends:" in the schema), in either order. Required
-                                  when both ends have the same label: there the
-                                  order of a and b says nothing.
+  join REL(parent=a, child=b)     the ends by the names the schema gives them, in
+                                  either order. Required for every relationship
+                                  the schema lists with "write: join ...": both
+                                  its ends have the same label, so the order of
+                                  a and b alone would say nothing. Labels and
+                                  filters go inside: (parent=a, child=b: Account).
+                                  A length goes after the type: REL*1..3(parent=a, child=b)
   left join a REL b               keep a when nothing matches; b is then null
   left join a R1 b R2 c           the whole chain matches, or none of it does
   left join g: Genre {name: "x"}  the same, for a node on its own
@@ -238,10 +241,12 @@ pub fn render(schema: Option<&Schema>, options: Options) -> String {
     }
     out.push_str("  Relationships (from -> to)\n");
     for edge in &schema.edges {
-        let ends = edge
-            .roles
-            .as_ref()
-            .map_or(String::new(), |r| format!(", ends: {} -> {}", r.from, r.to));
+        let ends = edge.roles.as_ref().map_or(String::new(), |r| {
+            format!(
+                "   write: join {}",
+                edge.role_form("a", "b").unwrap_or_default()
+            ) + &format!(" ({} -> {})", r.from, r.to)
+        });
         out.push_str(&format!(
             "    {}: {} -> {}{}{ends}\n",
             edge.ty,

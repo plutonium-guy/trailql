@@ -1719,3 +1719,63 @@ fn a_long_join_may_end_on_a_label_one_step_could_not_reach() {
         "MATCH (g:Genre)\nMATCH (g)<-[:ACTED_IN|IN_GENRE*2]-(a:Person)\nRETURN a.name"
     );
 }
+
+#[test]
+fn the_hint_for_unnamed_ends_is_the_corrected_line() {
+    let hint = |src: &str| {
+        compile_with(src, Some(&named_ends()), ALL).expect_err("E225")[0]
+            .hint
+            .clone()
+            .unwrap_or_default()
+    };
+    // Everything written on the line is kept, so nothing has to be re-placed.
+    let h = hint(
+        "from a: Account {code: 1} join a PARENT_OF*1..3 b: Account {code: 2} as rs path p select b",
+    );
+    assert!(
+        h.contains("`join PARENT_OF*1..3(parent=a, child=b: Account {code: 2}) as rs path p`"),
+        "{h}"
+    );
+    assert!(
+        h.contains("`join PARENT_OF*1..3(child=a, parent=b: Account {code: 2}) as rs path p`"),
+        "{h}"
+    );
+    // Both lines it offers compile.
+    for line in h.split('`').skip(1).step_by(2) {
+        with_named_ends(&format!("from a: Account {{code: 1}} {line} select b")).unwrap();
+    }
+    // A step of a chain cannot take the bracket form: there, a direction word.
+    let h = hint("from a: Account join a PARENT_OF b PARENT_OF c select c");
+    assert!(
+        h.contains("`out PARENT_OF`") && h.contains("`in PARENT_OF`"),
+        "{h}"
+    );
+    assert!(
+        with_named_ends("from a: Account join a out PARENT_OF b out PARENT_OF c select c").is_ok()
+    );
+    // The length is also taken after the bracket; `fmt` moves it.
+    assert_eq!(
+        with_named_ends("from a: Account join PARENT_OF(parent=a, child=b)*1..3 select b.caption")
+            .as_deref(),
+        Ok("MATCH (a:Account)\nMATCH (a)-[:PARENT_OF*1..3]->(b)\nRETURN b.caption")
+    );
+    assert_eq!(
+        trailql::format("join PARENT_OF(parent=a, child=b)*2 as rs").unwrap(),
+        "join PARENT_OF*2(parent=a, child=b) as rs"
+    );
+    // A node before the type and names after it: say where the node goes.
+    let errs = compile_with(
+        "from m: Account join e: Account PARENT_OF(parent=m, child=e) select e",
+        Some(&named_ends()),
+        ALL,
+    )
+    .expect_err("E101");
+    assert_eq!(errs[0].code, "E101");
+    assert!(
+        errs[0]
+            .hint
+            .as_deref()
+            .unwrap_or("")
+            .contains("inside the brackets")
+    );
+}

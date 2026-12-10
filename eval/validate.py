@@ -58,7 +58,7 @@ check(50 <= len(nodes) <= 60, f"{len(nodes)} labels")
 check(80 <= len(edges) <= 100, f"{len(edges)} edges")
 edge_props = {}
 for e in edges:
-    check(set(e) <= {"type", "from", "to", "props"}, f"edge keys {e}")
+    check(set(e) <= {"type", "from", "to", "props", "roles"}, f"edge keys {e}")
     check(e["from"] in nodes and e["to"] in nodes, f"edge end not a label: {e}")
     key = (e["from"], e["type"], e["to"])
     check(key not in edge_props, f"duplicate edge {key}")

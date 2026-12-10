@@ -1,0 +1,3 @@
+load csv "file:///customers.csv" as row
+create c: Customer {id: row.customerID, name: row.companyName, city: row.city, country: row.country}
+select count(*) as n

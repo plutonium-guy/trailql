@@ -1,6 +1,6 @@
 # Corp evaluation set (text-to-graph-query)
 
-- `corp.schema.json` - schema of a mid-size company graph: 55 labels, 100 edges (11 self-edges, 12 reused relationship types, 28 edges with properties).
+- `corp.schema.json` - schema of a mid-size company graph: 55 labels, 100 edges (11 self-edges, 12 reused relationship types, 28 edges with properties). Since run 3 the self-edges name their ends (`roles`); runs 1 and 2 were made without.
 - `corp.fixture.cypher` - the data: 447 nodes, 1057 relationships, one `CREATE` after `MATCH (n) DETACH DELETE n;`.
 - `gen_fixture.py` - the hand-written tables the fixture is generated from; edit there and rerun `python3 eval/gen_fixture.py`.
 - `corp.questions.json` - 48 questions with reference Cypher, 8 per category: direction, property, relprop, multihop, aggregate, negation_optional.

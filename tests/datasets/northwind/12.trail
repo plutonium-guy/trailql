@@ -1,0 +1,5 @@
+load csv "file:///employees.csv" as row
+where row.reportsTo <> "NULL"
+from e: Employee {id: int(row.employeeID)}, m: Employee {id: int(row.reportsTo)}
+link e REPORTS_TO m
+select count(*) as n

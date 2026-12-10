@@ -201,13 +201,14 @@ select b.caption
 
 `join PARENT_OF(child=b, parent=a)` means the same. Each end takes what a
 join end takes (`child=b: Account {code: 2}`, `child=_`); a length follows
-the type (`PARENT_OF*1..3(parent=a, child=b)`), and `as r` and `path p`
-follow the bracket. One end must be bound already or carry a label or
+the type (`PARENT_OF*1..3(parent=a, child=b)`; after the bracket is
+accepted too), and `as r` and `path p` follow the bracket. One end must be bound already or carry a label or
 filter. The form is for a single step.
 
 Once the ends are named, a join of that type between two nodes that could
 each be either end must say which is which: with the names, or with `out`
-or `in`. Left bare it is error `E225`, and the hint gives both readings. A
+or `in`. Left bare it is error `E225`, and the hint gives the whole corrected line
+for each of the two readings. A
 join whose labels already settle the direction needs neither. Names the
 schema does not have are also `E225`.
 

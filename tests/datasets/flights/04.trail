@@ -1,0 +1,5 @@
+load csv "file:///airports.dat" as row without headers
+create a: Airport {id: int(row[0]), name: row[1], city: row[2], iata: None if row[4] == "\\N" else row[4], lat: float(row[6]), lon: float(row[7]), altitude: int(row[8])}
+merge c: Country {name: row[3]}
+link a IN_COUNTRY c
+select count(*) as airports

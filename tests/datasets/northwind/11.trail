@@ -1,0 +1,3 @@
+load csv "file:///employees.csv" as row
+create e: Employee {id: int(row.employeeID), first: row.firstName, last: row.lastName, title: row.title, country: row.country}
+select count(*) as n

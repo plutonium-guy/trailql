@@ -1,0 +1,1 @@
+create constraint order_id on Order (id) unique

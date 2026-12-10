@@ -1,0 +1,1 @@
+create constraint customer_id on Customer (id) unique

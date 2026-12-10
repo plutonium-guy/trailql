@@ -1,0 +1,4 @@
+load csv "file:///orders.csv" as row
+from c: Customer {id: row.customerID}, e: Employee {id: int(row.employeeID)}
+link c PLACED o: Order {id: int(row.orderID), date: date(substring(row.orderDate, 0, 10)), required: date(substring(row.requiredDate, 0, 10)), shipped: None if row.shippedDate == "NULL" else date(substring(row.shippedDate, 0, 10)), freight: float(row.freight), ship_country: row.shipCountry} in SOLD e
+select count(*) as n

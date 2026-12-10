@@ -249,6 +249,11 @@ fn admin(a: &Admin) -> String {
     }
 }
 
+/// One `join` as it would be written, for hints that show the fix.
+pub fn hop_text(h: &Hop) -> String {
+    hop(h)
+}
+
 fn hop(h: &Hop) -> String {
     let mut out = String::new();
     if h.optional {

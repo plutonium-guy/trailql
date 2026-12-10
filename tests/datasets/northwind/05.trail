@@ -1,0 +1,1 @@
+create constraint supplier_id on Supplier (id) unique

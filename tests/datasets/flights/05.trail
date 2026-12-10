@@ -1,0 +1,5 @@
+load csv "file:///routes.dat" as row without headers
+where row[3] <> "\\N" and row[5] <> "\\N"
+from a: Airport {id: int(row[3])}, b: Airport {id: int(row[5])}
+link a ROUTE b {airline: row[0], stops: int(row[7])}
+select count(*) as routes

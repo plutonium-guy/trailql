@@ -231,6 +231,7 @@ scripts/neo4j-test.sh --explain     # only ask Neo4j to plan each query
 scripts/explain-sweep.sh            # Neo4j plans every query the compiler tests produce
 scripts/memgraph-test.sh            # the same cases on Memgraph, compiled with --dialect memgraph
 scripts/kuzu-test.py                # compatibility report against Kuzu (needs `pip install kuzu`)
+scripts/dataset-test.sh             # two public datasets, loaded through Trail; 33 answers checked against plain Python
 scripts/llm-eval.py haiku           # a model answers 34 questions in Trail and in Cypher (needs `claude`)
 scripts/checker-eval.py --models haiku,sonnet --trials 3   # the 55-label evaluation, see below
 scripts/neo4j-test.sh --down    # remove the test container

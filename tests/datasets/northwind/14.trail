@@ -1,0 +1,4 @@
+load csv "file:///order-details.csv" as row
+from o: Order {id: int(row.orderID)}, p: Product {id: int(row.productID)}
+link o CONTAINS p {price: float(row.unitPrice), quantity: int(row.quantity), discount: float(row.discount)}
+select count(*) as n
