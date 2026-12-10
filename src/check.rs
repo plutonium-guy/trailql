@@ -337,6 +337,8 @@ pub fn check(
         last_to: Vec::new(),
         last_link: Vec::new(),
         chain_ahead: false,
+        optional_new: BTreeSet::new(),
+        optional_from: None,
         in_repeat: false,
         rel_tests: HashSet::new(),
     };
@@ -418,6 +420,10 @@ struct Checker<'a> {
     last_link: Vec<String>,
     /// The join being checked is the first step of a chain.
     chain_ahead: bool,
+    /// Variables the `left join` just before this clause introduced, and
+    /// where that `left join` began.
+    optional_new: BTreeSet<String>,
+    optional_from: Option<usize>,
     /// Inside `repeat (...)`, where the first `join` starts from a new name.
     in_repeat: bool,
     rel_tests: HashSet<usize>,
@@ -454,6 +460,7 @@ impl Checker<'_> {
 
         for (at, clause) in clauses.iter().enumerate() {
             self.chain_ahead = matches!(clauses.get(at + 1), Some(Clause::Hop(next)) if next.chain);
+            self.track_optional(clauses, at);
             let projection = std::mem::take(&mut grouped);
             if self.scope.is_empty() {
                 self.empty_before.insert(clause.span().start);
@@ -478,6 +485,7 @@ impl Checker<'_> {
                         }
                         _ => self.phase = Phase::Open,
                     }
+                    self.left_join_undone(clauses, at, expr);
                     self.expr_here(expr, false);
                 }
                 Clause::Keep(p) => {
@@ -1462,6 +1470,145 @@ impl Checker<'_> {
             )),
         );
         None
+    }
+
+    /// Remember what a `left join` binds, for the `where` that may follow.
+    fn track_optional(&mut self, clauses: &[Clause], at: usize) {
+        let mut names: Vec<&Ident> = Vec::new();
+        fn of<'a>(clause: &'a Clause, names: &mut Vec<&'a Ident>) {
+            match clause {
+                Clause::Find(f) => names.push(&f.var),
+                Clause::Hop(h) => {
+                    names.push(&h.from);
+                    names.extend(&h.to);
+                    names.extend(&h.rel_var);
+                }
+                Clause::Group(g) => g.body.iter().for_each(|c| of(c, names)),
+                _ => {}
+            }
+        }
+        let clause = &clauses[at];
+        let head = match clause {
+            Clause::Find(f) => f.optional,
+            Clause::Hop(h) => h.optional && !h.chain,
+            Clause::Group(g) => g.optional,
+            _ => false,
+        };
+        let step = matches!(clause, Clause::Hop(h) if h.chain) && self.optional_from.is_some();
+        if head {
+            self.optional_new.clear();
+            self.optional_from = Some(at);
+        } else if !step {
+            if !matches!(clause, Clause::Where { .. }) {
+                self.optional_new.clear();
+                self.optional_from = None;
+            }
+            return;
+        }
+        of(clause, &mut names);
+        for name in names {
+            if !self.scope.contains_key(&name.name) {
+                self.optional_new.insert(name.name.clone());
+            }
+        }
+    }
+
+    /// `left join a R b` then `where b.x > 1`: no `b` means no `b.x`, the
+    /// test is never true for the rows the `left` was there to keep, and
+    /// the join has silently become a plain one.
+    fn left_join_undone(&mut self, clauses: &[Clause], at: usize, expr: &Expr) {
+        let Some(from) = self.optional_from.take() else {
+            return;
+        };
+        let new = std::mem::take(&mut self.optional_new);
+        fn terms<'a>(e: &'a Expr, out: &mut Vec<&'a Expr>) {
+            match &e.kind {
+                ExprKind::Binary(BinOp::And, l, r) => {
+                    terms(l, out);
+                    terms(r, out);
+                }
+                _ => out.push(e),
+            }
+        }
+        let of_new = |e: &Expr| match &e.kind {
+            ExprKind::Prop(base, _) => match &base.kind {
+                ExprKind::Var(v) if new.contains(v) => Some(v.clone()),
+                _ => None,
+            },
+            ExprKind::Var(v) if new.contains(v) => Some(v.clone()),
+            _ => None,
+        };
+        let mut all = Vec::new();
+        terms(expr, &mut all);
+        let found: Vec<(&Expr, String)> = all
+            .iter()
+            .filter_map(|term| match &term.kind {
+                ExprKind::Binary(
+                    BinOp::Eq
+                    | BinOp::Ne
+                    | BinOp::Lt
+                    | BinOp::Le
+                    | BinOp::Gt
+                    | BinOp::Ge
+                    | BinOp::In
+                    | BinOp::Contains
+                    | BinOp::StartsWith
+                    | BinOp::EndsWith
+                    | BinOp::Matches,
+                    l,
+                    r,
+                ) => of_new(l).or_else(|| of_new(r)).map(|v| (*term, v)),
+                _ => None,
+            })
+            .collect();
+        let Some((term, var)) = found.first().cloned() else {
+            return;
+        };
+        // Only the tests on the optional side move; the rest stay put.
+        let tests = found
+            .iter()
+            .map(|(t, _)| crate::print::expr_text(t))
+            .collect::<Vec<_>>()
+            .join(" and ");
+        let rest = if found.len() < all.len() {
+            ", leaving the other tests in `where`"
+        } else {
+            ""
+        };
+        // The same pattern with the condition inside it.
+        let mut inner: Vec<Clause> = Vec::new();
+        for clause in &clauses[from..at] {
+            match clause.clone() {
+                Clause::Find(mut f) => {
+                    f.optional = false;
+                    inner.push(Clause::Find(f));
+                }
+                Clause::Hop(mut h) => {
+                    h.optional = false;
+                    inner.push(Clause::Hop(h));
+                }
+                Clause::Group(g) => inner.extend(g.body),
+                other => inner.push(other),
+            }
+        }
+        let plain = crate::print::clauses_text(&inner);
+        let moved = if inner.iter().any(|c| matches!(c, Clause::Where { .. })) {
+            "move the condition into the bracket".to_string()
+        } else {
+            format!("write `left join ( {plain} where {tests} )`{rest}")
+        };
+        self.errs.push(
+            Diagnostic::new(
+                "E230",
+                term.span,
+                format!(
+                    "this drops every row the `left join` kept: where there is no `{var}`, the test is not true"
+                ),
+            )
+            .hint(format!(
+                "to keep those rows, {moved}; to drop them, write a plain `join`; to test for them, `{var} is null`"
+            )),
+        );
     }
 
     fn direction(

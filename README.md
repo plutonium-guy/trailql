@@ -47,11 +47,16 @@ group by ...`) is accepted too.
 
 ## Install
 
-```sh
-cargo install --path .
-```
+Download a binary for Linux, macOS or Windows from the
+[releases page](https://github.com/plutonium-guy/trailql/releases), unpack
+it and put `trail` on your path. Each archive has a `.sha256` beside it.
 
-This puts a `trail` binary on your path. Requires a Rust toolchain.
+Or build it, with a Rust toolchain (1.88 or later):
+
+```sh
+cargo install --git https://github.com/plutonium-guy/trailql   # the latest
+cargo install --path .                                         # from a checkout
+```
 
 ## Use
 
@@ -178,7 +183,7 @@ match compile("from p: Person select p.name", Some(&schema)) {
 
 ## Status
 
-Version 0.6. Reads (joins, chains, optional chains and groups, variable-length and
+Version 0.7. Reads (joins, chains, optional chains and groups, variable-length and
 shortest paths, quantified path patterns, aggregation with `having`, `case`,
 lists, maps, map projections, `reduce`, pattern subqueries, `sub`
 subqueries, `union`), writes, `foreach`, `load csv`, procedure calls, index

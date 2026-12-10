@@ -2,3 +2,4 @@ target/
 wasm/target/
 .DS_Store
 ._*
+netflix_titles.csv

@@ -69,7 +69,9 @@ Joins
   left join a R1 b R2 c           the whole chain matches, or none of it does
   left join g: Genre {name: "x"}  the same, for a node on its own
   where b is null                 after a left join, `where` filters rows as in SQL:
-                                  this keeps the a that have no b
+                                  this keeps the a that have no b. A test on b's
+                                  values (b.x > 1) goes inside brackets instead:
+                                  left join ( join a REL b where b.x > 1 )
   left join (                     several patterns as one: all of them match, or
     join a R1 b                   none does
     join c R2 b

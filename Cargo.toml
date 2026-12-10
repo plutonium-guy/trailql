@@ -1,7 +1,15 @@
 [package]
 name = "trailql"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2024"
+rust-version = "1.88"
+description = "Trail: a small SQL-shaped graph query language that compiles to Cypher, with a schema checker built for language models"
+repository = "https://github.com/plutonium-guy/trailql"
+homepage = "https://plutonium-guy.github.io/trailql/"
+readme = "README.md"
+keywords = ["cypher", "neo4j", "graph", "query-language", "llm"]
+categories = ["command-line-utilities", "compilers", "database"]
+exclude = ["web/", "wasm/", "eval/", "scripts/", ".github/", "tests/neo4j/", "tests/shop/", "tests/datasets/"]
 
 [dependencies]
 clap = { version = "4.6.10", features = ["derive"] }

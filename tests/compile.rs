@@ -1779,3 +1779,64 @@ fn the_hint_for_unnamed_ends_is_the_corrected_line() {
             .contains("inside the brackets")
     );
 }
+
+#[test]
+fn a_where_that_undoes_a_left_join_is_refused() {
+    let first = |src: &str| compile(src, Some(&schema())).expect_err("E230").remove(0);
+    let e = first(
+        "from p: Person left join p ACTED_IN m where m.released > 2000 select p.name, m.title",
+    );
+    assert_eq!(e.code, "E230");
+    let hint = e.hint.unwrap();
+    assert!(
+        hint.contains("`left join ( join p ACTED_IN m where m.released > 2000 )`"),
+        "{hint}"
+    );
+    // The form it offers compiles, and keeps the rows.
+    assert_eq!(
+        ok(
+            "from p: Person left join ( join p ACTED_IN m where m.released > 2000 ) select p.name, m.title"
+        ),
+        "MATCH (p:Person)\nOPTIONAL MATCH (p)-[:ACTED_IN]->(m) WHERE m.released > 2000\nRETURN p.name, m.title"
+    );
+    // Only the tests on the optional side are moved.
+    let e = first(
+        "from p: Person left join p ACTED_IN m in DIRECTED d where p.born > 1 and d.name = 'x' select p.name",
+    );
+    let hint = e.hint.unwrap();
+    assert!(
+        hint.contains("where d.name = \"x\" )` , leaving")
+            || hint.contains("where d.name = \"x\" )`, leaving"),
+        "{hint}"
+    );
+    assert_eq!(
+        codes(
+            "from p: Person left join g: Genre where g.name = 'x' select p.name",
+            true
+        ),
+        ["E230"]
+    );
+    assert_eq!(
+        codes(
+            "from p: Person left join ( join p ACTED_IN m ) where m.title contains 'x' select p.name",
+            true
+        ),
+        ["E230"]
+    );
+    // Without a schema too: it is about the shape of the query.
+    assert_eq!(
+        codes("from p: P left join p R m where m.x = 1 select p", false),
+        ["E230"]
+    );
+    // Tests that can hold with nothing matched are what `where` is for.
+    ok("from p: Person left join p ACTED_IN m where m is null select p.name");
+    ok("from p: Person left join p ACTED_IN m where m.released > 2000 or m is null select p.name");
+    ok("from p: Person left join p ACTED_IN m where coalesce(m.released, 0) > 2000 select p.name");
+    ok("from p: Person left join p ACTED_IN m where p.born > 1950 select p.name, m.title");
+    // A node that was there before the `left join` is not its to lose.
+    ok(
+        "from p: Person, m: Movie left join p ACTED_IN m as r where m.released > 2000 select p.name, r.roles",
+    );
+    // After a step in between, the rows are the writer's to filter.
+    ok("from p: Person left join p ACTED_IN m select p, m where m.released > 2000 select p.name");
+}

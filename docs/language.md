@@ -153,6 +153,12 @@ no director. A condition that is part of the optional match (keep the row,
 but only match films after 2000) goes inside a [group](#groups):
 `left join ( join p ACTED_IN m where m.released > 2000 )`.
 
+Written straight after the `left join`, `where m.released > 2000` would drop
+every row the `left` was there to keep, since with no `m` the test is not
+true. That is error `E230`, and the hint gives the bracket form. Tests that
+can hold with nothing matched (`m is null`, `... or m is null`,
+`coalesce(m.released, 0) > 2000`) are accepted.
+
 `{prop: value}` after a name or label is an equality filter:
 `from p: Person {name: $n}`, `join p ACTED_IN m {released: 1999}`.
 
@@ -702,6 +708,7 @@ in source order.
 | `E227` | A procedure does not yield that field. |
 | `E228` | Wrong number of arguments to a procedure. |
 | `E229` | The chosen database (`--dialect`) has no form for this. |
+| `E230` | A `where` compares a value from the `left join` just before it, which undoes the `left`. |
 | `E300` | Cypher input (`from-cypher`) has a syntax error. |
 | `E301` | Cypher input has no exact Trail form. |
 | `E302` | Internal: a converted query was not valid Trail. Please report it. |

@@ -486,15 +486,14 @@ Run 4 also had one wrong answer elsewhere (Sonnet, q38): `left join` then
 SQL and so dropped the customers with no orders. Under the old reading the
 same text was right. The other eight answers to that question across runs
 3 and 4 used the bracket form or `or o is null`. It is SQL's own classic
-mistake, now reproduced faithfully; the guide says so, and a check that
-points at it is a possible next step.
+mistake. Since 0.7 it is an error (`E230`) with the bracket form in the
+hint: a `where` that compares a value from the `left join` just before it
+can only undo the `left`, so nothing legitimate is refused.
 
 ## Possible next steps
 
 - Questions on which models do write a self-relationship backwards, to see
   whether named ends earn their cost.
-- A hint when a `where` straight after a `left join` tests a property of
-  the optional side without `is null`: it turns the join into a plain one.
 - `trail schema` over Bolt and for Memgraph.
 - A harder evaluation: held-out questions, a schema with several
   self-relationships and same-named properties on node and relationship,

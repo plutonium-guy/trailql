@@ -249,6 +249,15 @@ fn admin(a: &Admin) -> String {
     }
 }
 
+/// Clauses on one line, for hints that show the fix.
+pub fn clauses_text(list: &[Clause]) -> String {
+    clauses(list, 0)
+        .iter()
+        .map(|line| line.trim())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// One `join` as it would be written, for hints that show the fix.
 pub fn hop_text(h: &Hop) -> String {
     hop(h)
