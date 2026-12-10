@@ -1,7 +1,7 @@
 //! Checked syntax tree to Cypher text, one Cypher line per Trail clause.
 
 use crate::ast::*;
-use crate::check::Checked;
+use crate::check::{Checked, Dialect};
 
 /// Words Cypher treats specially. A Trail name that collides with one is
 /// backtick-quoted on the way out.
@@ -88,7 +88,11 @@ fn clauses(list: &[Clause], checked: &Checked) -> Vec<String> {
         }
         let reads = matches!(
             clause,
-            Clause::Find(_) | Clause::Each { .. } | Clause::Call(_) | Clause::Repeat(_)
+            Clause::Find(_)
+                | Clause::Each { .. }
+                | Clause::Call(_)
+                | Clause::Repeat(_)
+                | Clause::Group(_)
         ) || matches!(clause, Clause::Hop(h) if !h.chain);
         if (reads && after_write) || (is_where && !where_ok) {
             // `WITH *` is an error when there is nothing to carry.
@@ -116,8 +120,47 @@ fn clauses(list: &[Clause], checked: &Checked) -> Vec<String> {
                 let line = lines.last_mut().expect("a chained join follows a join");
                 line.push_str(&step(h, checked));
             }
-            Clause::Hop(h) => lines.push(hop(h, checked)),
-            Clause::Repeat(r) => lines.push(repeat(r, checked)),
+            Clause::Hop(h) => lines.push(format!("{} {}", matching(h.optional), hop(h, checked))),
+            Clause::Repeat(r) => {
+                lines.push(format!("{} {}", matching(r.optional), repeat(r, checked)));
+            }
+            // Several patterns in one MATCH: matched whole, and no
+            // relationship used twice among them.
+            Clause::Group(g) => {
+                let mut patterns: Vec<String> = Vec::new();
+                let mut conds: Vec<&Expr> = Vec::new();
+                for inner in &g.body {
+                    match inner {
+                        Clause::Find(f) => patterns.push(node(
+                            Some(&f.var),
+                            &f.labels,
+                            f.any_label,
+                            &f.props,
+                            checked,
+                        )),
+                        Clause::Hop(h) if h.chain && !patterns.is_empty() => {
+                            let last = patterns.last_mut().expect("a chained join follows a join");
+                            last.push_str(&step(h, checked));
+                        }
+                        Clause::Hop(h) => patterns.push(hop(h, checked)),
+                        Clause::Repeat(r) => patterns.push(repeat(r, checked)),
+                        Clause::Where { expr: e, .. } => conds.push(e),
+                        _ => {}
+                    }
+                }
+                let mut line = format!("{} {}", matching(g.optional), patterns.join(", "));
+                let tests: Vec<String> = match conds.as_slice() {
+                    [only] => vec![expr(only, 0, checked)],
+                    many => many
+                        .iter()
+                        .map(|c| expr(c, prec(BinOp::And), checked))
+                        .collect(),
+                };
+                if !tests.is_empty() {
+                    line.push_str(&format!(" WHERE {}", tests.join(" AND ")));
+                }
+                lines.push(line);
+            }
             // Grouping is implied by the projection; `having` has become a
             // `where` on a step before the result by the time it gets here.
             Clause::GroupBy { .. } | Clause::Having { .. } => {}
@@ -180,14 +223,25 @@ fn clauses(list: &[Clause], checked: &Checked) -> Vec<String> {
                         .collect();
                     line.push_str(&format!(" YIELD {}", fields.join(", ")));
                 }
+                if c.yield_all {
+                    line.push_str(" YIELD *");
+                }
                 lines.push(line);
             }
             Clause::Create(n) => lines.push(format!("CREATE {}", node_spec(n, checked))),
+            // A further step of the pattern on the line above.
+            Clause::Link(l) if l.chain && !lines.is_empty() => {
+                let line = lines.last_mut().expect("a chained link follows a link");
+                line.push_str(&link_step(l, checked));
+            }
             Clause::Link(l) => lines.push(format!("CREATE {}", link(l, checked))),
             Clause::Merge(m) => {
                 let target = match &m.target {
                     MergeTarget::Node(n) => node_spec(n, checked),
-                    MergeTarget::Link(l) => link(l, checked),
+                    MergeTarget::Link(l) => {
+                        let steps: String = m.rest.iter().map(|l| link_step(l, checked)).collect();
+                        format!("{}{steps}", link(l, checked))
+                    }
                 };
                 lines.push(format!("MERGE {target}"));
                 if !m.on_create.is_empty() {
@@ -247,6 +301,19 @@ fn clauses(list: &[Clause], checked: &Checked) -> Vec<String> {
                 expr(&f.list, 0, checked),
                 clauses(&f.body, checked).join(" ")
             )),
+            // Memgraph: `LOAD CSV FROM "f" WITH HEADER DELIMITER ";" AS row`.
+            Clause::Load(l) if checked.dialect == Dialect::Memgraph => {
+                let mut line = format!(
+                    "LOAD CSV FROM {} {} HEADER",
+                    expr(&l.url, 0, checked),
+                    if l.headers { "WITH" } else { "NO" }
+                );
+                if let Some(separator) = &l.separator {
+                    line.push_str(&format!(" DELIMITER {}", string(separator)));
+                }
+                line.push_str(&format!(" AS {}", name(&l.var.name)));
+                lines.push(line);
+            }
             Clause::Load(l) => {
                 let mut line = format!(
                     "LOAD CSV {}FROM {} AS {}",
@@ -270,11 +337,18 @@ fn clauses(list: &[Clause], checked: &Checked) -> Vec<String> {
         // A `sub` may write; Cypher wants the WITH after it either way.
         after_write = clause.is_write() || matches!(clause, Clause::Sub(_));
         where_ok = match clause {
-            Clause::Find(_)
-            | Clause::Hop(_)
-            | Clause::Repeat(_)
-            | Clause::Where { .. }
-            | Clause::Keep(_) => true,
+            // A group that filters has used up its MATCH's one WHERE.
+            // And a `where` after a `left join` filters the rows, as in
+            // SQL: straight after OPTIONAL MATCH it would only narrow what
+            // may match, and `where x is null` would keep every row.
+            Clause::Group(g) => {
+                !g.optional && !g.body.iter().any(|c| matches!(c, Clause::Where { .. }))
+            }
+            Clause::Find(f) => !f.optional,
+            Clause::Hop(h) if h.chain => where_ok,
+            Clause::Hop(h) => !h.optional,
+            Clause::Repeat(r) => !r.optional,
+            Clause::Where { .. } | Clause::Keep(_) => true,
             // The tail of a `select` still belongs to its WITH.
             Clause::Sort { .. }
             | Clause::Skip { .. }
@@ -343,12 +417,12 @@ fn admin(a: &Admin) -> String {
     }
 }
 
+fn matching(optional: bool) -> &'static str {
+    if optional { "OPTIONAL MATCH" } else { "MATCH" }
+}
+
+/// The pattern of a join, with its path name: `p = (a)-[:R]->(b)`.
 fn hop(h: &Hop, checked: &Checked) -> String {
-    let kw = if h.optional {
-        "OPTIONAL MATCH"
-    } else {
-        "MATCH"
-    };
     let pattern = format!(
         "{}{}",
         node(
@@ -360,14 +434,15 @@ fn hop(h: &Hop, checked: &Checked) -> String {
         ),
         step(h, checked)
     );
-    let pattern = match h.shortest {
-        Shortest::No => pattern,
-        Shortest::One => format!("shortestPath({pattern})"),
-        Shortest::All => format!("allShortestPaths({pattern})"),
+    // Memgraph writes the search into the relationship instead.
+    let pattern = match (h.shortest, checked.dialect) {
+        (Shortest::No, _) | (_, Dialect::Memgraph) => pattern,
+        (Shortest::One, Dialect::Neo4j) => format!("shortestPath({pattern})"),
+        (Shortest::All, Dialect::Neo4j) => format!("allShortestPaths({pattern})"),
     };
     match &h.path {
-        Some(path) => format!("{kw} {} = {pattern}", name(&path.name)),
-        None => format!("{kw} {pattern}"),
+        Some(path) => format!("{} = {pattern}", name(&path.name)),
+        None => pattern,
     }
 }
 
@@ -396,7 +471,23 @@ fn step(h: &Hop, checked: &Checked) -> String {
         }),
         (range, _) => range,
     };
-    if let Some(range) = range {
+    let memgraph = checked.dialect == Dialect::Memgraph && h.shortest != Shortest::No;
+    if let (true, Some(range)) = (memgraph, range) {
+        // `*BFS ..4` is one shortest path; `*ALLSHORTEST 4 (r, n | 1)`
+        // weighs every step the same, which makes it every shortest path.
+        rel.push_str(match h.shortest {
+            Shortest::All => " *ALLSHORTEST",
+            _ => " *BFS",
+        });
+        match (h.shortest, range.max) {
+            (Shortest::All, Some(hi)) => rel.push_str(&format!(" {hi}")),
+            (_, Some(hi)) => rel.push_str(&format!(" ..{hi}")),
+            (_, None) => {}
+        }
+        if h.shortest == Shortest::All {
+            rel.push_str(" (r, n | 1)");
+        }
+    } else if let Some(range) = range {
         rel.push('*');
         match (range.min, range.max) {
             (None, None) => {}
@@ -460,14 +551,9 @@ fn repeat(r: &Repeat, checked: &Checked) -> String {
         node_spec(&r.from, checked),
         node_spec(&r.to, checked)
     );
-    let kw = if r.optional {
-        "OPTIONAL MATCH"
-    } else {
-        "MATCH"
-    };
     match &r.path {
-        Some(path) => format!("{kw} {} = {pattern}", name(&path.name)),
-        None => format!("{kw} {pattern}"),
+        Some(path) => format!("{} = {pattern}", name(&path.name)),
+        None => pattern,
     }
 }
 
@@ -519,6 +605,11 @@ fn node_spec(n: &NodeSpec, checked: &Checked) -> String {
 }
 
 fn link(l: &Link, checked: &Checked) -> String {
+    format!("{}{}", node_spec(&l.from, checked), link_step(l, checked))
+}
+
+/// `-[r:TYPE {..}]->(to)`: one step of a link, after its start.
+fn link_step(l: &Link, checked: &Checked) -> String {
     let mut rel = String::new();
     if let Some(var) = &l.rel_var {
         rel.push_str(&name(&var.name));
@@ -529,11 +620,8 @@ fn link(l: &Link, checked: &Checked) -> String {
         rel.push(' ');
         rel.push_str(&map(&l.props, checked));
     }
-    format!(
-        "{}-[{rel}]->{}",
-        node_spec(&l.from, checked),
-        node_spec(&l.to, checked)
-    )
+    let (left, right) = if l.reversed { ("<-", "-") } else { ("-", "->") };
+    format!("{left}[{rel}]{right}{}", node_spec(&l.to, checked))
 }
 
 fn set_items(items: &[SetItem], checked: &Checked) -> String {
@@ -735,7 +823,12 @@ fn expr(e: &Expr, min: u8, checked: &Checked) -> String {
             labels,
             negated,
         } => {
-            let test = format!("{}{}", sub(inner, PREC_ATOM), label_text(labels));
+            let test = if checked.dialect == Dialect::Memgraph && checked.is_rel_test(e) {
+                // Memgraph has no `r:TYPE` test.
+                format!("type({}) = {}", sub(inner, 0), string(&labels[0].name))
+            } else {
+                format!("{}{}", sub(inner, PREC_ATOM), label_text(labels))
+            };
             if *negated {
                 (format!("NOT {test}"), PREC_NOT)
             } else {

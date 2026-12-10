@@ -6,13 +6,14 @@ pub mod check;
 pub mod cypher;
 pub mod diag;
 pub mod emit;
+pub mod introspect;
 pub mod lexer;
 pub mod parser;
 pub mod print;
 pub mod prompt;
 pub mod schema;
 
-pub use check::Options;
+pub use check::{Dialect, Options};
 pub use diag::Diagnostic;
 pub use schema::Schema;
 

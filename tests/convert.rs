@@ -155,18 +155,115 @@ fn reserved_words_are_quoted() {
 
 #[test]
 fn inexact_forms_are_refused() {
-    // Two optional patterns would match piece by piece.
+    // More than one shortest path, or a shortest path over a longer pattern.
+    assert_eq!(code("MATCH p = SHORTEST 3 (a)-[:R]-+(b) RETURN p"), "E301");
     assert_eq!(
-        code("MATCH (p) OPTIONAL MATCH (p)-[:A]->(m), (p)-[:B]->(d) RETURN p"),
+        code("MATCH p = ANY SHORTEST (a)-[:R]->(x)-[:S]->+(b) RETURN p"),
         "E301"
     );
     assert_eq!(
-        code("OPTIONAL MATCH (x)-[:A]->(y)-[:B]->(z) RETURN z"),
+        code("MATCH p = (a) ((x)-[:R]->(y)){1,3} (b)-[:S]->(c) RETURN p"),
         "E301"
     );
-    assert_eq!(code("MERGE (a:A)-[:R]->(b:B)-[:S]->(c:C)"), "E301");
-    assert_eq!(code("MATCH (n:A|B&C) RETURN n"), "E301");
+    // Cypher's own errors are passed on as such.
+    assert_eq!(
+        code("MATCH p = shortestPath((a)-[:R*]->(x)-[:S*]->(b)) RETURN p"),
+        "E300"
+    );
     assert_eq!(code("MATCH (n RETURN n"), "E300");
+}
+
+#[test]
+fn optional_patterns_stay_whole() {
+    // Several patterns in one OPTIONAL MATCH: all of them or none.
+    assert_eq!(
+        trail("MATCH (p) OPTIONAL MATCH (p)-[:A]->(m), (p)-[:B]->(d) WHERE m.x > d.x RETURN p"),
+        "from p\nleft join (\n  join p out A m\n  join p out B d\n  where m.x > d.x\n)\nselect p"
+    );
+    assert_eq!(
+        round("MATCH (p) OPTIONAL MATCH (p)-[:A]->(m), (p)-[:B]->(d) WHERE m.x > d.x RETURN p"),
+        "MATCH (p)\nOPTIONAL MATCH (p)-[:A]->(m), (p)-[:B]->(d) WHERE m.x > d.x\nRETURN p"
+    );
+    // One MATCH never uses a relationship twice; the bracket keeps that.
+    assert_eq!(
+        round("MATCH (p) OPTIONAL MATCH (p)-[:A]->(m), (p)-[:A]->(d) RETURN p"),
+        "MATCH (p)\nOPTIONAL MATCH (p)-[:A]->(m), (p)-[:A]->(d)\nRETURN p"
+    );
+    // A chain that starts at a new node with no label.
+    assert_eq!(
+        trail("OPTIONAL MATCH (x)-[:A]->(y)-[:B]->(z) RETURN z"),
+        "left join (\n  from x\n  join x out A y out B z\n)\nselect z"
+    );
+    assert_eq!(
+        round("OPTIONAL MATCH (x)-[:A]->(y)-[:B]->(z) RETURN z"),
+        "OPTIONAL MATCH (x), (x)-[:A]->(y)-[:B]->(z)\nRETURN z"
+    );
+    // One relationship from a new labelled node is still one clause.
+    assert_eq!(
+        trail("OPTIONAL MATCH (x:X)-[:A]->(y) RETURN y"),
+        "left join x: X out A y\nselect y"
+    );
+    // A condition on the OPTIONAL MATCH narrows the match; after a
+    // `left join` it would drop rows, so it goes inside the bracket.
+    assert_eq!(
+        trail("MATCH (p) OPTIONAL MATCH (p)-[:A]->(m) WHERE m.x > 1 RETURN p, m"),
+        "from p\nleft join (\n  join p out A m\n  where m.x > 1\n)\nselect p, m"
+    );
+    assert_eq!(
+        round("MATCH (p) OPTIONAL MATCH (p)-[:A]->(m) WHERE m.x > 1 RETURN p, m"),
+        "MATCH (p)\nOPTIONAL MATCH (p)-[:A]->(m) WHERE m.x > 1\nRETURN p, m"
+    );
+    assert_eq!(
+        round("MATCH (p) OPTIONAL MATCH (p)-[:A]->(m) WITH * WHERE m IS NULL RETURN p"),
+        "MATCH (p)\nOPTIONAL MATCH (p)-[:A]->(m)\nWITH *\nWHERE m IS NULL\nRETURN p"
+    );
+}
+
+#[test]
+fn label_expressions_become_tests() {
+    assert_eq!(
+        trail("MATCH (n:A|B&C) RETURN n"),
+        "from n\nwhere n is A or n is B and n is C\nselect n"
+    );
+    assert_eq!(
+        trail("MATCH (n:(A|B)&!C) WHERE n.x = 1 RETURN n"),
+        "from n\nwhere (n is A or n is B) and n is not C and n.x = 1\nselect n"
+    );
+    assert_eq!(
+        round("MATCH (a:A)-[:R]->(:!B) RETURN a"),
+        "MATCH (a:A)\nMATCH (a)-[:R]->(n1)\nWHERE NOT n1:B\nRETURN a"
+    );
+}
+
+#[test]
+fn shortest_keywords_and_merged_chains() {
+    assert_eq!(
+        trail("MATCH p = SHORTEST 1 (a:A)-[:R]-+(b:B) RETURN length(p)"),
+        "from a: A\nshortest join a any R* b: B path p\nselect length(p)"
+    );
+    assert_eq!(
+        trail("MATCH (a:A), (b:B) MATCH p = ALL SHORTEST (a)-[:R]->{1,4}(b) RETURN p"),
+        "from a: A\nfrom b: B\nall shortest join a out R*1..4 b path p\nselect p"
+    );
+    // Without a length, shortestPath walks one relationship.
+    assert_eq!(
+        trail("MATCH (a:A), (b:B) MATCH p = shortestPath((a)-[:R]->(b)) RETURN p"),
+        "from a: A\nfrom b: B\nshortest join a out R*1 b path p\nselect p"
+    );
+    assert_eq!(
+        trail(
+            "MERGE (a:A {k: 1})-[:R]->(b:B {k: 2})<-[:S {w: 1}]-(c:C {k: 3}) ON CREATE SET c.new = true"
+        ),
+        "merge link a: A {k: 1} R b: B {k: 2} in S c: C {k: 3} {w: 1}\n  on create set c.new = true"
+    );
+    assert_eq!(
+        round("MERGE (a:A {k: 1})-[:R]->(b:B {k: 2})<-[:S {w: 1}]-(c:C {k: 3})"),
+        "MERGE (a:A {k: 1})-[:R]->(b:B {k: 2})<-[:S {w: 1}]-(c:C {k: 3})"
+    );
+    assert_eq!(
+        trail("CALL db.labels() YIELD *"),
+        "call db.labels() yield *"
+    );
 }
 
 #[test]
@@ -203,7 +300,7 @@ fn forms_that_used_to_be_refused() {
     );
     assert_eq!(
         trail("MATCH (a)-[:R*1..2 {w: 1}]->(b) RETURN b"),
-        "from a\njoin a out R*1..2 b as r1\nwhere all(r2 in r1 where r2.w = 1)\nselect b"
+        "from a\njoin a out R*1..2 b as r1\nwhere all(r2.w = 1 for r2 in r1)\nselect b"
     );
 }
 
@@ -247,7 +344,7 @@ fn uniqueness_covers_variable_length() {
     );
     assert!(
         trail("MATCH (a)-[:R*]->(b), (b)-[:R*]->(c) RETURN c")
-            .contains("none(x3 in r1 where x3 in r2)")
+            .contains("none(x3 in r2 for x3 in r1)")
     );
     assert_eq!(code("MATCH (a)-[r:R]->(b)-[r]->(c) RETURN c"), "E300");
 }

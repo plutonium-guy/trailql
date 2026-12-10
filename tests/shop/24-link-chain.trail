@@ -1,0 +1,4 @@
+# One created pattern: an order, what it contains, and who stocks that.
+from c: Customer {name: "Ana"}
+link c PLACED o: Order {id: 900, placed: "2024-06-01", status: "new"} CONTAINS p: Product {sku: "T-1", name: "Test", price: 1.5} {quantity: 2} as line in STOCKS w: Warehouse {city: "Testville"} {units: 7} as held
+select c.name, o.id, line.quantity, p.sku, held.units, w.city

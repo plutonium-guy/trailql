@@ -423,7 +423,9 @@ fn quantifiers() {
         "WHERE any(x IN xs WHERE x > 1) AND all(x IN xs WHERE x > 0) \
          AND none(x IN xs WHERE x > 5) AND single(x IN xs WHERE x = 1)"
     ));
-    assert!(hint("each xs in [[1]] return any(x in xs)").contains("any(x in list where"));
+    assert!(
+        hint("each xs in [[1]] return any(x in xs)").contains("any(<condition> for x in list)")
+    );
     // `all`, `none`, `single` stay usable as ordinary names.
     ok("each all in [1] keep all as none return none");
 }
@@ -680,7 +682,12 @@ fn link_direction_is_checked_not_inferred() {
         codes_all("find g: Genre find m: Movie link g ACTED_IN m"),
         ["E209"]
     );
-    assert!(hint_all("find p: Person find m: Movie link p out ACTED_IN m").contains("swap"));
+    // `in` points a link back; alone it is just the other order.
+    assert_eq!(
+        ok_all("from p: Person, m: Movie link m in ACTED_IN p"),
+        "MATCH (p:Person)\nMATCH (m:Movie)\nCREATE (p)-[:ACTED_IN]->(m)"
+    );
+    assert!(hint_all("from p: Person, m: Movie link p any ACTED_IN m").contains("one direction"));
     // An end written with a label is created along with the relationship.
     assert_eq!(
         ok_all("find p: Person link p ACTED_IN m: Movie {title: 'x'}"),
@@ -1330,5 +1337,385 @@ fn a_selected_column_may_be_named_bare() {
             true
         ),
         ["E201"]
+    );
+}
+
+fn named_ends() -> Schema {
+    Schema::from_json(
+        r#"{"nodes": {"Account": {"caption": "string", "code": "int"}, "Person": {"name": "string"}},
+            "edges": [
+              {"type": "PARENT_OF", "from": "Account", "to": "Account",
+               "roles": {"from": "parent", "to": "child"}, "props": {"since": "int"}},
+              {"type": "OWNS", "from": "Person", "to": "Account",
+               "roles": {"from": "owner", "to": "account"}}],
+            "procedures": {"my.search": {"args": ["string"], "yields": {"node": "node", "score": "float"}}}}"#,
+    )
+    .expect("schema parses")
+}
+
+fn with_named_ends(src: &str) -> Result<String, Vec<&'static str>> {
+    compile_with(src, Some(&named_ends()), ALL)
+        .map_err(|errs| errs.iter().map(|e| e.code).collect())
+}
+
+#[test]
+fn a_relationship_between_like_nodes_needs_its_ends_named() {
+    // Read left to right this would be a guess.
+    assert_eq!(
+        with_named_ends("from a: Account join a PARENT_OF b select b.caption"),
+        Err(vec!["E225"])
+    );
+    assert_eq!(
+        with_named_ends("from a: Account join a PARENT_OF*1..3 b select b.caption"),
+        Err(vec!["E225"])
+    );
+    // Named, either order means the same.
+    let down = "MATCH (a:Account)\nMATCH (a)-[:PARENT_OF]->(b)\nRETURN b.caption";
+    assert_eq!(
+        with_named_ends("from a: Account join PARENT_OF(parent=a, child=b) select b.caption")
+            .as_deref(),
+        Ok(down)
+    );
+    assert_eq!(
+        with_named_ends("from a: Account join PARENT_OF(child=b, parent=a) select b.caption")
+            .as_deref(),
+        Ok("MATCH (a:Account)\nMATCH (b)<-[:PARENT_OF]-(a)\nRETURN b.caption")
+    );
+    // A word for the direction is as explicit as the names.
+    assert_eq!(
+        with_named_ends("from a: Account join a out PARENT_OF b select b.caption").as_deref(),
+        Ok(down)
+    );
+    // Labels, filters, a length, a name for the relationship and the path.
+    assert_eq!(
+        with_named_ends(
+            "from a: Account join PARENT_OF*1..3(child=a, parent=top: Account {code: 1}) as rs path p \
+             select top.caption, length(p), size(rs)"
+        )
+        .as_deref(),
+        Ok("MATCH (a:Account)\nMATCH p = (a)<-[rs:PARENT_OF*1..3]-(top:Account {code: 1})\n\
+            RETURN top.caption, length(p), size(rs)")
+    );
+    // Where the labels already tell the ends apart, nothing more is asked.
+    assert!(with_named_ends("from p: Person join p OWNS a select a.caption").is_ok());
+    assert!(
+        with_named_ends("from p: Person join OWNS(account=a, owner=p) select a.caption").is_ok()
+    );
+    // A wrong name is one error, not two.
+    assert_eq!(
+        with_named_ends("from a: Account join PARENT_OF(parent=a, kid=b) select b"),
+        Err(vec!["E225"])
+    );
+    // Names need a schema that has them.
+    assert_eq!(
+        codes(
+            "from a: Movie join ACTED_IN(actor=p, film=a) select p",
+            true
+        ),
+        ["E225"]
+    );
+    assert_eq!(
+        codes("from a: A join R(x=a, y=b) select b", false),
+        ["E225"]
+    );
+    assert_eq!(
+        trailql::format(
+            "from a: Account join PARENT_OF*2(child=a,parent=t:Account{code:1}) as rs select t"
+        )
+        .unwrap(),
+        "from a: Account\njoin PARENT_OF*2(child=a, parent=t: Account {code: 1}) as rs\nselect t"
+    );
+}
+
+#[test]
+fn patterns_matched_as_one() {
+    assert_eq!(
+        ok(
+            "from p: Person left join ( join p ACTED_IN m  join d: Person DIRECTED m where d.born > 1950 ) \
+            select p.name, d.name"
+        ),
+        "MATCH (p:Person)\nOPTIONAL MATCH (p)-[:ACTED_IN]->(m), (d:Person)-[:DIRECTED]->(m) WHERE d.born > 1950\n\
+         RETURN p.name, d.name"
+    );
+    // A `where` after a group that has none is the group's own; after one
+    // that has, it filters the rows.
+    assert_eq!(
+        ok("join ( from p: Person from m: Movie ) where p.born = m.released select p.name"),
+        "MATCH (p:Person), (m:Movie)\nWHERE p.born = m.released\nRETURN p.name"
+    );
+    assert_eq!(
+        ok(
+            "from p: Person left join ( join p ACTED_IN m where m.released > 2000 ) where m is null select p.name"
+        ),
+        "MATCH (p:Person)\nOPTIONAL MATCH (p)-[:ACTED_IN]->(m) WHERE m.released > 2000\nWITH *\nWHERE m IS NULL\nRETURN p.name"
+    );
+    assert_eq!(
+        codes("from p: Person join ( select p ) select p", true),
+        ["E101"]
+    );
+    assert_eq!(
+        codes(
+            "from p: Person join ( left join p ACTED_IN m ) select p",
+            true
+        ),
+        ["E101"]
+    );
+    assert_eq!(
+        trailql::format(
+            "from p:Person left join(join p ACTED_IN m join d:Person DIRECTED m) select p"
+        )
+        .unwrap(),
+        "from p: Person\nleft join (\n  join p ACTED_IN m\n  join d: Person DIRECTED m\n)\nselect p"
+    );
+    // SQL's list of tables.
+    assert_eq!(
+        ok("from p: Person, m: Movie where p.born = m.released select p.name"),
+        "MATCH (p:Person)\nMATCH (m:Movie)\nWHERE p.born = m.released\nRETURN p.name"
+    );
+}
+
+#[test]
+fn links_chain_like_joins() {
+    assert_eq!(
+        ok_all(
+            "from p: Person link p ACTED_IN m: Movie {title: 'x'} in DIRECTED d: Person {name: 'y'}"
+        ),
+        "MATCH (p:Person)\nCREATE (p)-[:ACTED_IN]->(m:Movie {title: \"x\"})<-[:DIRECTED]-(d:Person {name: \"y\"})"
+    );
+    assert_eq!(
+        ok_all(
+            "from p: Person merge link p ACTED_IN m: Movie {title: 'x'} IN_GENRE g: Genre {name: 'z'} \
+                on create set m.released = 2000"
+        ),
+        "MATCH (p:Person)\nMERGE (p)-[:ACTED_IN]->(m:Movie {title: \"x\"})-[:IN_GENRE]->(g:Genre {name: \"z\"})\n\
+         ON CREATE SET m.released = 2000"
+    );
+    // Each step is checked against the schema on its own.
+    assert_eq!(
+        codes_all(
+            "from p: Person link p ACTED_IN m: Movie {title: 'x'} DIRECTED d: Person {name: 'y'}"
+        ),
+        ["E208"]
+    );
+    assert_eq!(
+        trailql::format("link a R b in S c: C {n:1} as s").unwrap(),
+        "link a R b in S c: C {n: 1} as s"
+    );
+}
+
+#[test]
+fn procedures_are_checked_where_they_are_known() {
+    assert_eq!(
+        with_named_ends(
+            "call my.search('x') yield node, score where score > 0.5 select node.caption"
+        )
+        .as_deref(),
+        Ok(
+            "CALL my.search(\"x\") YIELD node, score\nWITH *\nWHERE score > 0.5\nRETURN node.caption"
+        )
+    );
+    assert_eq!(
+        with_named_ends("call my.search('x') yield node, scor select node"),
+        Err(vec!["E227"])
+    );
+    assert_eq!(
+        with_named_ends("call my.search('x', 2) yield node select node"),
+        Err(vec!["E228"])
+    );
+    // The database's own procedures are known without a schema.
+    assert_eq!(
+        codes_all("call db.label() yield label select label"),
+        ["E226"]
+    );
+    assert_eq!(
+        codes_all("call db.labels() yield name select name"),
+        ["E227"]
+    );
+    assert_eq!(
+        codes_all("call db.labels(1) yield label select label"),
+        ["E228"]
+    );
+    // Anything else is not Trail's to judge.
+    ok_all("call apoc.meta.stats() yield labels select labels");
+    ok_all("call db.somethingNew(1, 2) yield x select x");
+    // `yield *` is for a call on its own.
+    assert_eq!(
+        ok_all("call db.labels() yield *"),
+        "CALL db.labels() YIELD *"
+    );
+    assert_eq!(codes_all("call db.labels() yield * select label"), ["E210"]);
+}
+
+#[test]
+fn the_relationships_of_a_long_join_are_checked_one_by_one() {
+    let src = "from a: Person join a ACTED_IN*1..2 b as rs";
+    assert_eq!(codes(&format!("{src} select rs.roles"), true), ["E215"]);
+    assert_eq!(
+        codes(&format!("{src} select [r.rolez for r in rs]"), true),
+        ["E205"]
+    );
+    assert_eq!(
+        codes(
+            &format!("{src} where all(size(r.rolez) > 1 for r in rs) select b"),
+            true
+        ),
+        ["E205"]
+    );
+    assert_eq!(
+        codes(&format!("{src} each r in rs select r.rolez"), true),
+        ["E205"]
+    );
+    ok(&format!("{src} select [r.roles for r in rs], size(rs)"));
+}
+
+#[test]
+fn python_spellings() {
+    let python = ok("each xs in [[1, 2, 3]] select \
+        [x * 2 for x in xs if x > 1] as a, [x for x in xs if x > 1] as b, [x * 2 for x in xs] as c, \
+        any(x > 1 for x in xs) as d, all(x > 1 for x in xs if x < 3) as e, \
+        'big' if size(xs) > 1_000 else 'small' as f, 0 < size(xs) <= 5 as g, \
+        len(xs) as h, xs[0] is None as i, xs[1:2] as j, xs[:2] as k, 2 ** 3 as l, True as m, None as n, str(1) as o");
+    assert_eq!(
+        python,
+        "UNWIND [[1, 2, 3]] AS xs\nRETURN [x IN xs WHERE x > 1 | x * 2] AS a, [x IN xs WHERE x > 1] AS b, \
+         [x IN xs | x * 2] AS c, any(x IN xs WHERE x > 1) AS d, all(x IN xs WHERE NOT x < 3 OR x > 1) AS e, \
+         CASE WHEN size(xs) > 1000 THEN \"big\" ELSE \"small\" END AS f, 0 < size(xs) AND size(xs) <= 5 AS g, \
+         size(xs) AS h, xs[0] IS NULL AS i, xs[1..2] AS j, xs[..2] AS k, 2 ^ 3 AS l, true AS m, null AS n, toString(1) AS o"
+    );
+    // The older spellings mean the same, and `fmt` writes Python's.
+    assert_eq!(
+        trailql::format("each xs in [[1]] select [x in xs where x > 1 | x * 2], any(x in xs where x > 1), a if b else c").unwrap(),
+        "each xs in [[1]]\nselect [x * 2 for x in xs if x > 1], any(x > 1 for x in xs), case when b then a else c end"
+    );
+    assert!(hint("each xs in [[1]] select 1 if size(xs) > 1").contains("else"));
+}
+
+#[test]
+fn cypher_for_memgraph() {
+    use trailql::Dialect;
+    let memgraph = |src: &str| {
+        let options = Options {
+            dialect: Dialect::Memgraph,
+            ..ALL
+        };
+        compile_with(src, Some(&schema()), options)
+            .map_err(|e| e.iter().map(|e| e.code).collect::<Vec<_>>())
+    };
+    assert_eq!(
+        memgraph("from a: Person {name: 'x'}, b: Person {name: 'y'} shortest join a FOLLOWS b path p select length(p)")
+            .as_deref(),
+        Ok("MATCH (a:Person {name: \"x\"})\nMATCH (b:Person {name: \"y\"})\n\
+            MATCH p = (a)-[:FOLLOWS *BFS]->(b)\nRETURN length(p)")
+    );
+    assert_eq!(
+        memgraph("from a: Person, b: Person all shortest join a any FOLLOWS*..4 b path p select length(p)")
+            .as_deref(),
+        Ok("MATCH (a:Person)\nMATCH (b:Person)\nMATCH p = (a)-[:FOLLOWS *ALLSHORTEST 4 (r, n | 1)]-(b)\nRETURN length(p)")
+    );
+    assert_eq!(
+        memgraph(
+            "from p: Person join p ACTED_IN|DIRECTED m as r where r is ACTED_IN select m.title"
+        )
+        .as_deref(),
+        Ok(
+            "MATCH (p:Person)\nMATCH (p)-[r:ACTED_IN|DIRECTED]->(m)\nWHERE type(r) = \"ACTED_IN\"\nRETURN m.title"
+        )
+    );
+    assert_eq!(
+        memgraph("load csv 'file:///x.csv' as row separator ';' select row.name").as_deref(),
+        Ok("LOAD CSV FROM \"file:///x.csv\" WITH HEADER DELIMITER \";\" AS row\nRETURN row.name")
+    );
+    assert_eq!(
+        memgraph("from a: Person repeat a to b *1..3 ( join x FOLLOWS y ) select b.name"),
+        Err(vec!["E229"])
+    );
+    assert_eq!(memgraph("drop index person_name"), Err(vec!["E229"]));
+}
+
+#[test]
+fn where_after_a_left_join_filters_rows() {
+    // As in SQL: this is how "those without" is asked.
+    assert_eq!(
+        ok("from m: Movie left join d: Person DIRECTED m where d is null select m.title"),
+        "MATCH (m:Movie)\nOPTIONAL MATCH (d:Person)-[:DIRECTED]->(m)\nWITH *\nWHERE d IS NULL\nRETURN m.title"
+    );
+    assert_eq!(
+        ok("from p: Person left join p ACTED_IN m in DIRECTED d where d is null select p.name"),
+        "MATCH (p:Person)\nOPTIONAL MATCH (p)-[:ACTED_IN]->(m)<-[:DIRECTED]-(d)\nWITH *\nWHERE d IS NULL\nRETURN p.name"
+    );
+    assert_eq!(
+        ok("from p: Person left join g: Genre {name: 'x'} where g is null select p.name"),
+        "MATCH (p:Person)\nOPTIONAL MATCH (g:Genre {name: \"x\"})\nWITH *\nWHERE g IS NULL\nRETURN p.name"
+    );
+    assert_eq!(
+        ok("from p: Person left join ( join p ACTED_IN m ) where m is null select p.name"),
+        "MATCH (p:Person)\nOPTIONAL MATCH (p)-[:ACTED_IN]->(m)\nWITH *\nWHERE m IS NULL\nRETURN p.name"
+    );
+    // A condition that is part of the match goes inside the bracket.
+    assert_eq!(
+        ok(
+            "from p: Person left join ( join p ACTED_IN m where m.released > 2000 ) select p.name, m.title"
+        ),
+        "MATCH (p:Person)\nOPTIONAL MATCH (p)-[:ACTED_IN]->(m) WHERE m.released > 2000\nRETURN p.name, m.title"
+    );
+    // A plain join is unchanged.
+    assert_eq!(
+        ok("from p: Person join p ACTED_IN m where m.released > 2000 select p.name"),
+        "MATCH (p:Person)\nMATCH (p)-[:ACTED_IN]->(m)\nWHERE m.released > 2000\nRETURN p.name"
+    );
+}
+
+#[test]
+fn a_long_join_may_end_on_a_label_one_step_could_not_reach() {
+    // Person to Person through films: no single ACTED_IN does that.
+    assert_eq!(
+        ok(
+            "from a: Person {name: 'x'}, b: Person {name: 'y'} shortest join a any ACTED_IN b path p select length(p)"
+        ),
+        "MATCH (a:Person {name: \"x\"})\nMATCH (b:Person {name: \"y\"})\n\
+         MATCH p = shortestPath((a)-[:ACTED_IN*]-(b))\nRETURN length(p)"
+    );
+    ok("from a: Person join a any ACTED_IN*2 b: Person select b.name");
+    ok("from a: Person join a any _*2..4 g: Genre select g.name");
+    // One step still has to fit.
+    assert_eq!(
+        codes(
+            "from a: Person join a any ACTED_IN b: Person select b.name",
+            true
+        ),
+        ["E209"]
+    );
+    assert_eq!(
+        codes(
+            "from a: Person join a any ACTED_IN*1 b: Person select b.name",
+            true
+        ),
+        ["E209"]
+    );
+    // In one direction no walk gets there; the hint says how.
+    assert_eq!(
+        codes(
+            "from a: Person join a ACTED_IN*2 b: Person select b.name",
+            true
+        ),
+        ["E209"]
+    );
+    assert!(
+        hint("from a: Person join a ACTED_IN*2 b: Person select b.name").contains("any ACTED_IN")
+    );
+    // An end the relationship never touches is still wrong.
+    assert_eq!(
+        codes(
+            "from a: Person join a any ACTED_IN*2 g: Genre select g.name",
+            true
+        ),
+        ["E209"]
+    );
+    // A directed walk can cross types and still be checked at each end.
+    ok("from a: Person join a ACTED_IN|IN_GENRE*2 g: Genre select g.name");
+    // Read from the far end, the same walk is found backwards.
+    assert_eq!(
+        ok("from g: Genre join g ACTED_IN|IN_GENRE*2 a: Person select a.name"),
+        "MATCH (g:Genre)\nMATCH (g)<-[:ACTED_IN|IN_GENRE*2]-(a:Person)\nRETURN a.name"
     );
 }

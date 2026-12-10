@@ -83,6 +83,7 @@ pub enum Clause {
         span: Span,
     },
     Repeat(Repeat),
+    Group(Group),
 }
 
 impl Clause {
@@ -100,6 +101,7 @@ impl Clause {
             Clause::Load(x) => x.span,
             Clause::Admin(x) => x.span,
             Clause::Repeat(x) => x.span,
+            Clause::Group(x) => x.span,
             Clause::GroupBy { span, .. } | Clause::Having { span, .. } => *span,
             Clause::Where { span, .. }
             | Clause::Sort { span, .. }
@@ -124,6 +126,8 @@ impl Clause {
             Clause::GroupBy { .. } => "group by",
             Clause::Having { .. } => "having",
             Clause::Repeat(_) => "repeat",
+            Clause::Group(g) if g.optional => "left join",
+            Clause::Group(_) => "join",
             Clause::Limit { .. } => "limit",
             Clause::Each { .. } => "each",
             Clause::Call(_) => "call",
@@ -212,6 +216,10 @@ pub struct Hop {
     pub to_props: Props,
     /// Name for the whole path walked.
     pub path: Option<Ident>,
+    /// `join PARENT_OF(parent=a, child=b)`: the schema's names for the two
+    /// ends, in the order `from` and `to` were written. The direction then
+    /// comes from the names, not from the order.
+    pub roles: Option<(Ident, Ident)>,
     pub span: Span,
 }
 
@@ -256,6 +264,17 @@ pub struct Repeat {
     /// `join` clauses forming one chain, then at most one `where`.
     pub body: Vec<Clause>,
     pub path: Option<Ident>,
+    pub span: Span,
+}
+
+/// `join ( from a: A  join a R b  join c S b  where ... )`: several patterns
+/// matched as one, so that `left join ( ... )` is all of them or none, and
+/// no relationship is used twice among them.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Group {
+    pub optional: bool,
+    /// `from`, `join` and `repeat` clauses, then any `where`.
+    pub body: Vec<Clause>,
     pub span: Span,
 }
 
@@ -362,6 +381,8 @@ pub struct Call {
     pub name: Ident,
     pub args: Vec<Expr>,
     pub yields: Vec<(Ident, Option<Ident>)>,
+    /// `yield *`: every field, for a call that is the whole query.
+    pub yield_all: bool,
     pub span: Span,
 }
 
@@ -377,10 +398,18 @@ pub struct NodeSpec {
     pub span: Span,
 }
 
-/// A relationship to create or merge, always from `from` to `to`. An end
-/// written with a label or properties is a node created along with it.
+/// A relationship to create or merge, from `from` to `to` unless
+/// `reversed`. An end written with a label or properties is a node created
+/// along with it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Link {
+    /// A further step of the pattern the previous `link` began:
+    /// `link a R b S c`. `from` then repeats the previous end.
+    pub chain: bool,
+    /// `link a R b in S c`: this step points back, from `to` to `from`.
+    /// Only a chained step can be; a single `link a in R b` is stored as
+    /// `link b R a`.
+    pub reversed: bool,
     pub from: NodeSpec,
     pub ty: Ident,
     pub rel_var: Option<Ident>,
@@ -399,6 +428,8 @@ pub enum MergeTarget {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Merge {
     pub target: MergeTarget,
+    /// Further steps of a merged chain: `merge link a R b S c`.
+    pub rest: Vec<Link>,
     pub on_create: Vec<SetItem>,
     pub on_match: Vec<SetItem>,
     pub span: Span,

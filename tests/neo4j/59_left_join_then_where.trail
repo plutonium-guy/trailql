@@ -1,0 +1,5 @@
+from p: Person
+left join p DIRECTED m
+where m is null
+select p.name
+order by p.name

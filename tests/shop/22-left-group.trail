@@ -1,0 +1,9 @@
+# Per customer, the products they both bought and reviewed. The bracket is
+# one pattern: a purchase without a review of it does not count.
+from c: Customer
+left join (
+  join c PLACED o CONTAINS p
+  join c WROTE r ABOUT p
+)
+select c.name, count(distinct p) as bought_and_reviewed
+order by c.name

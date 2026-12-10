@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Run the live cases against Memgraph, to see how far the generated Cypher
-# travels beyond Neo4j. Memgraph prints results differently, so a case
+# Run the live cases against Memgraph, compiled with `--dialect memgraph`,
+# to see how far the generated Cypher travels beyond Neo4j. Memgraph prints results differently, so a case
 # passes when it runs and returns as many rows as Neo4j did (the .expected
 # file). This is a compatibility report, not part of the test suite: it
 # always exits 0 unless the database cannot be started.
@@ -31,7 +31,7 @@ done
 echo "RETURN 1;" | shell >/dev/null || { echo "Memgraph did not become ready" >&2; exit 2; }
 
 cargo build --quiet
-ran=0 same=0 differ=0 rejected=0
+ran=0 same=0 differ=0 rejected=0 unsupported=0
 
 suite() {
     local cases="$1" schema="$2"
@@ -44,7 +44,7 @@ suite() {
         if [[ -f "$base.flags" ]]; then
             read -r -a flags < "$base.flags"
         fi
-        cypher="$(./target/debug/trail compile "$case" -s "$schema" ${flags[@]+"${flags[@]}"})"
+        cypher="$(./target/debug/trail compile "$case" -s "$schema" --dialect memgraph ${flags[@]+"${flags[@]}"} 2>&1)" || { ran=$((ran + 1)); unsupported=$((unsupported + 1)); echo "NO FORM  $label: $(echo "$cypher" | head -1 | cut -c1-120)"; continue; }
         # mgconsole takes no parameters: write them into the query.
         if [[ -f "$base.params" ]]; then
             while IFS= read -r line; do
@@ -81,4 +81,4 @@ suite() {
 
 suite tests/neo4j examples/movies.schema.json
 suite tests/shop examples/shop.schema.json
-echo "Memgraph: $ran cases, $same ran with the same row count, $differ differed, $rejected rejected"
+echo "Memgraph: $ran cases, $same ran with the same row count, $differ differed, $rejected rejected by Memgraph, $unsupported the compiler says Memgraph cannot do"

@@ -114,6 +114,30 @@ In the model evaluation that was the most common first-attempt error, and
 every repair chose `out`, which is also how a person reads the line. The
 rule was guarding against a mistake nobody made.
 
+That held for `FOLLOWS`, where "a follows b" is how anyone says it. It did
+not hold for `PARENT_OF` or `REPORTS_TO` between nodes of one label: in the
+55-label evaluation, flipped self-relationships were the errors the checker
+could not see, because both orders fit the schema. Asking for `out` or `in`
+again would not help; a writer who has the direction backwards types the
+wrong word with equal confidence. So the schema may name the two ends
+(`"roles": {"from": "parent", "to": "child"}`), and a join is then written
+`join PARENT_OF(parent=a, child=b)`, as keyword arguments are in Python.
+The writer states which node plays which part, which they know, and the
+compiler works out the arrow, which they did not. Where the ends are named,
+the bare form is refused (`E225`) with both readings in the hint. Where
+they are not, nothing changes. Whether this fixes the errors seen in the
+evaluation has not been measured: the evaluation schema has no names for
+its ends yet.
+
+### Several patterns as one
+
+`left join ( join ... join ... where ... )` is one `OPTIONAL MATCH` with
+commas. It exists because all-or-nothing matching across two patterns has
+no other spelling: two `left join` clauses keep the first when the second
+fails. The plain `join ( ... )` is the same `MATCH` with commas and brings
+Cypher's rule that one pattern never uses a relationship twice. The
+converter used to refuse such queries; it now writes a group.
+
 ### Chains, and what one pattern means
 
 A multi-step pattern in Cypher is all-or-nothing under `OPTIONAL MATCH`,
@@ -167,6 +191,11 @@ refused; a write that guessed wrong would store bad data. So `link` checks
 the direction against the schema and, if it only fits the other way,
 refuses with the corrected line in the hint.
 
+A `link` may run on as a chain, `link a R b: B {..} in S c: C {..}`, which
+is one `CREATE` (or one `MERGE`: there the whole pattern is found or the
+whole of it made, which several `merge link` clauses would not do). `in`
+turns one step round; `any` is refused.
+
 An end of a `link` written with a label is created with it. That is needed
 for `merge link a REL b: B {..}`, where merging the node and then the
 relationship is not the same as merging the pattern. A bare name always
@@ -213,14 +242,46 @@ are followed through operators so `"a" + 1` fails at compile time (`E220`).
 Anything of unknown type passes: the check is there to catch plain mistakes,
 not to be a type system.
 
+### What was taken from Python
+
+SQL gave Trail its clause words. For expressions, people and models reach
+for Python as readily, so its forms are accepted: `[x * 2 for x in xs if
+x > 1]`, `any(x > 1 for x in xs)`, `a if c else b`, `1 < x <= 5`,
+`xs[1:3]`, `True` / `False` / `None`, `is None`, `**`, `len` / `str` /
+`int` / `float` / `bool`, `1_000`. The comprehension and the quantifier
+became the standard spelling, since they read in the order they are said;
+Cypher's `[x in xs where c | v]` is still accepted. The rest are rewritten
+by `trail fmt` to the forms Trail already had.
+
+Three habits of the language were followed as well. One obvious way: every
+accepted spelling has one standard form. Explicit over implicit: named ends
+instead of a guessed direction. Errors do not pass silently: a procedure
+name one letter off, or a field it does not yield, is now an error rather
+than something the database reports later. `tests/docs.rs` is doctest
+applied to the reference: the Trail blocks in the README and
+`docs/language.md` must parse, a block followed by its Cypher must compile
+to exactly that, every form the guide teaches must parse and be left alone
+by `trail fmt`, and the error table and the list of reserved words must
+match the compiler's.
+
+### One switch for another database
+
+`--dialect memgraph` changes only what Memgraph spells differently
+(shortest paths, a type test on a relationship, `load csv`) and refuses
+what it has no form for (`E229`). It does not translate procedure names.
+Kuzu was tried with `scripts/kuzu-test.py` and no dialect was written: of
+79 cases 47 gave the same number of rows, 2 differed and 30 were rejected,
+across too many separate features (schema commands, `CALL { }`,
+`shortestPath`, label predicates, `LOAD CSV`, map projection, and more) for
+a switch to cover, and it needs its tables declared before any data.
+
 ### Converting from Cypher is exact or refused
 
 `trail from-cypher` exists so existing queries and Cypher habits have a way
 in. Cypher's patterns carry two meanings that separate hops do not: a
 relationship is never used twice within one `MATCH`, and an `OPTIONAL MATCH`
 matches whole or not at all. The converter writes the first into the result
-(`where r1 != r2`) and refuses queries that depend on the second across
-several steps. A loose conversion that returns different rows would be worse
+(`where r1 != r2`) and the second as a `left join ( ... )` group. A loose conversion that returns different rows would be worse
 than none. The live suite checks this: every case is compiled, converted
 back, compiled again and must still produce the expected rows.
 
@@ -238,6 +299,8 @@ back, compiled again and must still produce the expected rows.
 | `src/prompt.rs` | The language guide given to models. |
 | `src/cypher.rs` | Cypher text to the Trail syntax tree. |
 | `src/print.rs` | Syntax tree to Trail text (formatter, converter output). |
+| `src/introspect.rs` | Rows from a live database to a schema (`trail schema`). |
+| `tests/docs.rs` | The README, the reference and the guide, checked against the compiler. |
 | `wasm/` | WebAssembly bindings (separate crate). |
 | `web/` | The browser converter: static page plus the built module. |
 | `tests/convert.rs` | Cypher to Trail tests. |
@@ -252,17 +315,27 @@ The library interface is `compile` / `compile_with` (Trail to Cypher),
 ## Known limits
 
 - Generated Cypher is verified on Neo4j 5 Community: `scripts/neo4j-test.sh`
-  runs 79 cases over two fixture graphs (movies, and a shop with nine
+  runs 86 cases over two fixture graphs (movies, and a shop with nine
   relationship types), each also after a round trip through `from-cypher`
   and under `EXPLAIN`; `scripts/explain-sweep.sh` has Neo4j plan every query
-  the compiler tests produce (106 queries, none rejected).
-- Memgraph accepts most but not all of it. `scripts/memgraph-test.sh`: of
-  the 79 cases, 67 run and return as many rows as Neo4j; 12 are rejected.
-  Those are `shortest` joins (Memgraph has its own path syntax), `repeat`
-  (no quantified path patterns), a label test on a relationship in `where`,
-  `call db.labels()`, `load csv`, and the `drop index` / `drop constraint`
-  commands. Only row counts are compared there, not values. No other
-  database has been tried.
+  the compiler tests produce (132 queries: 117 planned, 15 skipped as schema
+  commands or for functions the test database lacks, none rejected).
+- Memgraph, with `--dialect memgraph`: `scripts/memgraph-test.sh` runs the
+  86 cases; 78 return as many rows as Neo4j, 4 the compiler refuses as
+  having no Memgraph form (`repeat`, three `drop` commands by name) and 4
+  Memgraph rejects: two calls to `db.*` procedures it does not have, and
+  the two `load csv` cases, which fail because the test does not copy the
+  files into its container, so that syntax is unverified. Only row counts
+  are compared there, not values. Without the switch 12 of the first 79
+  were rejected.
+- Kuzu: see "One switch for another database" above.
+- `trail schema` has been run against one Neo4j 5 database (the shop
+  fixture, where it rebuilt the hand-written schema exactly). It reads
+  every relationship unless `--sample` is given, speaks only Neo4j's HTTP
+  API, and sees only what the data contains: a label with no nodes, or a
+  property no node has yet, is absent.
+- Named ends work on a single-step `join` only, not on `link` or inside a
+  chain.
 - With a schema, labels are treated as exclusive when a hop rejoins a bound
   variable (`E216`). A graph whose nodes carry several labels must bind them
   together with `&`.
@@ -278,11 +351,11 @@ The library interface is `compile` / `compile_with` (Trail to Cypher),
   it does not show that a model writes Trail better than Cypher. It shows
   that what Trail's checker lets through was right more often than what
   Neo4j's `EXPLAIN` lets through, for the weaker model, on two questions.
-- The guide in `src/prompt.rs` and `docs/language.md` describe the same
-  language in two places and must be kept in step by hand.
-- A relationship variable on a variable-length or shortest hop is a list;
-  its properties are not checked.
-- Procedure names and yielded fields are not validated.
+- The guide in `src/prompt.rs` and `docs/language.md` are still two texts.
+  `tests/docs.rs` checks that each is true of the compiler, not that the
+  guide covers everything in the reference.
+- Procedures are checked only where Trail knows them: a built-in list for
+  Neo4j and whatever the schema file gives. Others pass unchecked.
 - The Cypher reader covers the Cypher that Trail can express, not all of
   Cypher; it is tested on Trail's own output and hand-written cases, not on
   a corpus of third-party queries.
@@ -367,11 +440,11 @@ one trial) is kept but has not been rerun for 0.5.
 
 ## Possible next steps
 
-- A dialect switch for Memgraph (shortest paths, `load csv`, schema
-  commands), and a run against Kuzu.
+- Names for the ends of the self-relationships in the evaluation schema,
+  and a rerun to see whether flipped directions go away.
+- `trail schema` over Bolt and for Memgraph.
 - A harder evaluation: held-out questions, a schema with several
   self-relationships and same-named properties on node and relationship,
   more trials, and a model family other than Claude.
-- `trail schema` to build the schema file from a live database.
 - The forms listed under "Not covered" in `docs/language.md`, as real
   queries call for them.

@@ -4,7 +4,7 @@ A graph query language that reads like SQL and compiles to Cypher. It checks
 every query against your schema before a database sees it, which is what
 makes it safe to hand to a language model.
 
-```
+```trail
 from p: Person {name: $actor}
 join p ACTED_IN m: Movie
 join d: Person DIRECTED m
@@ -63,7 +63,12 @@ trail check query.trail -s schema.json           # validate only
 trail prompt -s schema.json                      # text to give a model
 trail from-cypher query.cypher                   # Cypher back to Trail
 trail fmt query.trail                            # rewrite in the one standard spelling
+trail schema --url http://localhost:7474 > schema.json   # build the schema file from a running Neo4j
+trail compile query.trail -s schema.json --dialect memgraph   # Cypher as Memgraph takes it
 ```
+
+`trail schema` reads the password from the environment (`NEO4J_PASSWORD`,
+or the variable named by `--password-env`), never from the command line.
 
 Queries are read-only by default. These switches widen that, on `compile`,
 `check` and `prompt` alike:
@@ -112,9 +117,9 @@ Directions are always written out, so the result compiles without a schema.
 A multi-step pattern stays one chained `join`, which keeps Cypher's rule
 that a pattern never uses one relationship twice; where two separate
 patterns of a `MATCH` could, the converter adds `r1 <> r2`. Cypher that
-Trail cannot say exactly (an `OPTIONAL MATCH` of several comma-separated
-patterns, `MERGE` of a long pattern) is refused with error `E301` and a
-hint, never converted loosely.
+Trail cannot say exactly (`SHORTEST 3`, a quantified pattern inside a
+longer one) is refused with error `E301` and a hint, never converted
+loosely.
 
 ## In the browser
 
@@ -173,13 +178,22 @@ match compile("from p: Person select p.name", Some(&schema)) {
 
 ## Status
 
-Version 0.5. Reads (joins, chains, optional chains, variable-length and
+Version 0.6. Reads (joins, chains, optional chains and groups, variable-length and
 shortest paths, quantified path patterns, aggregation with `having`, `case`,
 lists, maps, map projections, `reduce`, pattern subqueries, `sub`
 subqueries, `union`), writes, `foreach`, `load csv`, procedure calls, index
 and constraint commands, type and function-name checks, and conversion from
 Cypher. What is still missing from Cypher is listed in
 [docs/language.md](docs/language.md#not-covered).
+
+0.6 added, among other things: names for the two ends of a relationship
+that joins a label to itself (`join PARENT_OF(parent=a, child=b)`), so its
+direction can be checked; `left join ( ... )` for several patterns that
+match as one; chains in `link` and `merge link`; checks on procedure calls;
+`trail schema`; `--dialect memgraph`; and Python's expression forms
+(`[x * 2 for x in xs if x > 1]`, `any(x > 1 for x in xs)`,
+`a if c else b`, `1 < x <= 5`), of which the comprehension and the
+quantifier are now the standard spelling.
 
 0.5 changed the standard spelling to SQL's words. Everything written for
 0.4 (`find`, `hop`, `keep`, `return`, `sort`, `skip`) still compiles;
@@ -210,12 +224,13 @@ they do not show, are in [docs/design.md](docs/design.md#evaluation).
 ## Tests
 
 ```sh
-cargo test                # compiler and converter: text in, text or error codes out
-scripts/neo4j-test.sh     # live: 79 cases over two graphs in Neo4j 5 (needs Docker)
+cargo test                # compiler, converter, and the docs and guide checked against both
+scripts/neo4j-test.sh     # live: 86 cases over two graphs in Neo4j 5 (needs Docker)
 scripts/neo4j-test.sh --roundtrip   # same, after Trail -> Cypher -> Trail -> Cypher
 scripts/neo4j-test.sh --explain     # only ask Neo4j to plan each query
 scripts/explain-sweep.sh            # Neo4j plans every query the compiler tests produce
-scripts/memgraph-test.sh            # compatibility report against Memgraph
+scripts/memgraph-test.sh            # the same cases on Memgraph, compiled with --dialect memgraph
+scripts/kuzu-test.py                # compatibility report against Kuzu (needs `pip install kuzu`)
 scripts/llm-eval.py haiku           # a model answers 34 questions in Trail and in Cypher (needs `claude`)
 scripts/checker-eval.py --models haiku,sonnet --trials 3   # the 55-label evaluation, see below
 scripts/neo4j-test.sh --down    # remove the test container

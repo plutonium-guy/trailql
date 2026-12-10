@@ -1,0 +1,6 @@
+# Comprehension, conditional, chained comparison, len, ==, digit separators.
+from c: Customer
+join c PLACED o
+select c.name as name, collect(o) as orders
+select name, [o.id for o in orders if o.status == "delivered"] as delivered, "regular" if len(orders) > 1 else "new" as kind, any(o.status == "cancelled" for o in orders) as cancelled, 0 < len(orders) < 1_000 as sane
+order by name

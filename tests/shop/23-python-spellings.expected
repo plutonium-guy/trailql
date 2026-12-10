@@ -1,0 +1,5 @@
+name, delivered, kind, cancelled, sane
+"Ana", [1, 2], "regular", FALSE, TRUE
+"Ben", [3, 6], "regular", FALSE, TRUE
+"Chloe", [], "new", TRUE, TRUE
+"Dev", [], "new", FALSE, TRUE

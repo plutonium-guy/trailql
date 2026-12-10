@@ -85,6 +85,50 @@ struct Cypher<'a> {
     bound: HashSet<String>,
 }
 
+/// A Cypher label expression.
+enum Labels {
+    Name(String),
+    All(Vec<Labels>),
+    Any(Vec<Labels>),
+    Not(Box<Labels>),
+}
+
+impl Labels {
+    fn name(self) -> Option<String> {
+        match self {
+            Labels::Name(name) => Some(name),
+            _ => None,
+        }
+    }
+
+    /// The expression as a condition on the node called `node`.
+    fn test(&self, node: &str) -> Expr {
+        let has = |label: &str, negated: bool| {
+            ex(ExprKind::HasLabel {
+                expr: Box::new(var(node)),
+                labels: vec![id(label)],
+                negated,
+            })
+        };
+        let join = |parts: &[Labels], op: BinOp| {
+            parts
+                .iter()
+                .map(|p| p.test(node))
+                .reduce(|a, b| binary(op, a, b))
+                .expect("a label expression has at least one label")
+        };
+        match self {
+            Labels::Name(label) => has(label, false),
+            Labels::All(parts) => join(parts, BinOp::And),
+            Labels::Any(parts) => join(parts, BinOp::Or),
+            Labels::Not(inner) => match &**inner {
+                Labels::Name(label) => has(label, true),
+                other => ex(ExprKind::Unary(UnOp::Not, Box::new(other.test(node)))),
+            },
+        }
+    }
+}
+
 fn id(name: &str) -> Ident {
     Ident {
         name: name.to_string(),
@@ -578,22 +622,29 @@ impl Cypher<'_> {
             }
             _ => None,
         };
+        let mut var = var;
         let mut labels = Vec::new();
         let mut any_label = false;
-        while self.eat(&Tok::Colon) {
-            labels.push(self.name("a label")?);
-            while matches!(self.peek(), Tok::Amp | Tok::Pipe) {
-                let any = self.bump() == Tok::Pipe;
-                if labels.len() > 1 && any != any_label {
-                    return Err(self.unsupported(
-                        self.span(),
-                        "a label expression mixing `&` and `|`",
-                        "match on one kind and test the rest in WHERE",
-                    ));
+        let mut label_test = None;
+        if self.eat(&Tok::Colon) {
+            match self.label_or()? {
+                Labels::Name(one) => labels.push(one),
+                Labels::All(parts) if parts.iter().all(|p| matches!(p, Labels::Name(_))) => {
+                    labels.extend(parts.into_iter().filter_map(Labels::name));
                 }
-                any_label = any;
-                self.eat(&Tok::Colon);
-                labels.push(self.name("a label")?);
+                Labels::Any(parts) if parts.iter().all(|p| matches!(p, Labels::Name(_))) => {
+                    any_label = true;
+                    labels.extend(parts.into_iter().filter_map(Labels::name));
+                }
+                // `:A&(B|C)`, `:!A`: said as a test on the node instead.
+                mixed => {
+                    let name = match &var {
+                        Some(name) => name.clone(),
+                        None => self.fresh("n"),
+                    };
+                    label_test = Some(mixed.test(&name));
+                    var = Some(name);
+                }
             }
         }
         let props = self.map()?;
@@ -606,6 +657,10 @@ impl Cypher<'_> {
         } else {
             None
         };
+        let cond = match (label_test, cond) {
+            (Some(a), Some(b)) => Some(binary(BinOp::And, a, b)),
+            (a, b) => a.or(b),
+        };
         self.expect(Tok::RParen, "`)` to close the node")?;
         Ok(Node {
             var,
@@ -614,6 +669,46 @@ impl Cypher<'_> {
             props,
             cond,
         })
+    }
+
+    /// A label expression after its first `:`: `A`, `A:B`, `A&B`, `A|B`,
+    /// `!A`, `(A|B)&C`.
+    fn label_or(&mut self) -> Res<Labels> {
+        let mut parts = vec![self.label_and()?];
+        while self.eat(&Tok::Pipe) {
+            self.eat(&Tok::Colon);
+            parts.push(self.label_and()?);
+        }
+        Ok(if parts.len() == 1 {
+            parts.remove(0)
+        } else {
+            Labels::Any(parts)
+        })
+    }
+
+    fn label_and(&mut self) -> Res<Labels> {
+        let mut parts = vec![self.label_not()?];
+        while matches!(self.peek(), Tok::Amp | Tok::Colon) {
+            self.bump();
+            parts.push(self.label_not()?);
+        }
+        Ok(if parts.len() == 1 {
+            parts.remove(0)
+        } else {
+            Labels::All(parts)
+        })
+    }
+
+    fn label_not(&mut self) -> Res<Labels> {
+        if self.eat(&Tok::Bang) {
+            return Ok(Labels::Not(Box::new(self.label_not()?)));
+        }
+        if self.eat(&Tok::LParen) {
+            let inner = self.label_or()?;
+            self.expect(Tok::RParen, "`)` to close the label expression")?;
+            return Ok(inner);
+        }
+        Ok(Labels::Name(self.name("a label")?))
     }
 
     /// `+`, `*`, `{2}`, `{1,3}`, `{2,}`, `{,3}` after a relationship or a
@@ -728,10 +823,35 @@ impl Cypher<'_> {
         } else {
             Shortest::No
         };
-        if shortest != Shortest::No {
+        let mut wrapped = shortest != Shortest::No;
+        if wrapped {
             self.bump();
             self.bump();
         }
+        // `SHORTEST 1 (a)-[:R]-+(b)`, `ANY SHORTEST`, `ALL SHORTEST`.
+        let mut shortest = shortest;
+        if !wrapped {
+            let one = self.kw(0, "SHORTEST") && matches!(self.nth(1), Tok::Int(_));
+            let any = self.kw(0, "ANY") && self.kw(1, "SHORTEST");
+            let all = self.kw(0, "ALL") && self.kw(1, "SHORTEST");
+            if one && *self.nth(1) != Tok::Int("1".to_string()) {
+                return Err(self.unsupported(
+                    span,
+                    "SHORTEST k for more than one path",
+                    "Trail has `shortest join` (one path) and `all shortest join` (every shortest path)",
+                ));
+            }
+            if one || any || all {
+                self.bump();
+                self.bump();
+                if !self.eat_kw("PATH") {
+                    self.eat_kw("PATHS");
+                }
+                shortest = if all { Shortest::All } else { Shortest::One };
+            }
+        }
+        let keyword_form = shortest != Shortest::No && !wrapped;
+        wrapped &= shortest != Shortest::No;
         let mut nodes = vec![self.node()?];
         let mut rels = Vec::new();
         let mut repeat = None;
@@ -768,8 +888,37 @@ impl Cypher<'_> {
             rels.push(self.rel()?);
             nodes.push(self.node()?);
         }
-        if shortest != Shortest::No {
+        if wrapped {
             self.expect(Tok::RParen, "`)`")?;
+        }
+        if shortest != Shortest::No {
+            // Cypher's own rule for shortestPath; the keyword form allows
+            // more, which Trail's one-step `shortest join` cannot say.
+            if rels.len() != 1 {
+                return Err(if keyword_form {
+                    self.unsupported(
+                        span,
+                        "a shortest path over a pattern of several relationships",
+                        "Trail's `shortest join` walks one relationship type (or several with `A|B`) any number of times",
+                    )
+                } else {
+                    Diagnostic::new(
+                        "E300",
+                        span,
+                        "Cypher: shortestPath takes a pattern with exactly one relationship",
+                    )
+                    .hint(
+                        "use a single variable-length relationship: `shortestPath((a)-[:R*]-(b))`",
+                    )
+                });
+            }
+            // Without a length the relationship is walked once.
+            if rels[0].range.is_none() {
+                rels[0].range = Some(Range {
+                    min: Some(1),
+                    max: Some(1),
+                });
+            }
         }
         Ok(Path {
             var,
@@ -877,6 +1026,7 @@ impl Cypher<'_> {
                 to_any_label: to_any,
                 to_props: Vec::new(),
                 path: path_var.filter(|_| k == 0).map(id),
+                roles: None,
                 span,
             }));
         }
@@ -920,12 +1070,62 @@ impl Cypher<'_> {
     fn add_match(
         &mut self,
         optional: bool,
-        mut paths: Vec<Path>,
+        paths: Vec<Path>,
         filter: Option<Expr>,
         span: Span,
         out: &mut Vec<Clause>,
     ) -> Res<()> {
-        let first = out.len();
+        if !optional {
+            return self.unroll(paths, filter, span, out, false);
+        }
+        // An OPTIONAL MATCH is all-or-nothing. As one clause it stays so
+        // with `left`; as several it goes into `left join ( ... )`, which
+        // is one MATCH again.
+        let mut inner = Vec::new();
+        self.unroll(paths, filter, span, &mut inner, true)?;
+        let steps = inner
+            .iter()
+            .filter(|c| !matches!(c, Clause::Where { .. }))
+            .filter(|c| !matches!(c, Clause::Hop(h) if h.chain))
+            .count();
+        // A condition written on the OPTIONAL MATCH narrows what may
+        // match; after a `left join` it would filter rows instead.
+        let filtered = inner.iter().any(|c| matches!(c, Clause::Where { .. }));
+        if steps == 1 && !filtered {
+            for clause in &mut inner {
+                match clause {
+                    Clause::Find(f) => f.optional = true,
+                    Clause::Hop(h) => h.optional = true,
+                    Clause::Repeat(r) => r.optional = true,
+                    _ => {}
+                }
+            }
+            out.extend(inner);
+        } else if steps >= 1 {
+            out.push(Clause::Group(Group {
+                optional: true,
+                body: inner,
+                span,
+            }));
+        } else {
+            // Only conditions on nodes that are already bound: nothing to
+            // match, so nothing that could fail to.
+            out.extend(inner);
+        }
+        Ok(())
+    }
+
+    /// `whole`: the clauses will sit in one `join ( ... )`, which is one
+    /// MATCH, so Cypher's rule about relationships holds without help.
+    fn unroll(
+        &mut self,
+        mut paths: Vec<Path>,
+        filter: Option<Expr>,
+        span: Span,
+        out: &mut Vec<Clause>,
+        whole: bool,
+    ) -> Res<()> {
+        let optional = false;
         let mut conds: Vec<Expr> = Vec::new();
         for node in paths.iter_mut().flat_map(|p| &mut p.nodes) {
             conds.extend(node.cond.take());
@@ -974,7 +1174,7 @@ impl Cypher<'_> {
                 let same = va.is_some() && va == vb;
                 // Within one chained pattern the rule holds by itself.
                 let together = a.0 == b.0 && chained[a.0];
-                if overlap && !same && !together {
+                if overlap && !same && !together && !(whole && paths.len() > 1) {
                     distinct_pairs.push((*a, *b));
                 }
             }
@@ -1009,7 +1209,6 @@ impl Cypher<'_> {
         }
 
         for (path, chained) in paths.into_iter().zip(chained) {
-            let single = path.rels.len() == 1;
             if let Some((inner, filter, range)) = path.repeat {
                 let mut ends = path.nodes.into_iter().map(|mut n| {
                     self.bound.extend(n.var.clone());
@@ -1073,7 +1272,7 @@ impl Cypher<'_> {
                                 Dir::Any => Dir::Any,
                             };
                         }
-                    } else if !optional {
+                    } else {
                         let name = match nodes[0].var.clone() {
                             Some(name) => name,
                             None => self.fresh("n"),
@@ -1088,26 +1287,12 @@ impl Cypher<'_> {
                             props: Vec::new(),
                             span,
                         }));
-                    } else {
-                        return Err(self.unsupported(
-                            span,
-                            "an optional pattern of several steps that starts at an unlabelled new node",
-                            "give the first node of the pattern a label",
-                        ));
                     }
                 }
                 out.extend(self.chain(nodes, rels, optional, var.as_deref(), span, &mut conds));
                 self.bound.extend(var);
                 continue;
             }
-            if path.shortest != Shortest::No && !single {
-                return Err(self.unsupported(
-                    path.span,
-                    "shortestPath over more than one relationship",
-                    "use a single variable-length relationship",
-                ));
-            }
-
             let Path {
                 var: path_var,
                 shortest,
@@ -1132,6 +1317,7 @@ impl Cypher<'_> {
             let labels = std::mem::take(&mut nodes[start].labels);
             let props = std::mem::take(&mut nodes[start].props);
             let any_label = nodes[start].any_label;
+            let mut carried: Option<(Vec<Ident>, bool)> = None;
             if self.bound.contains(&start_name) {
                 let mut again = Node {
                     labels,
@@ -1140,6 +1326,12 @@ impl Cypher<'_> {
                     ..Node::default()
                 };
                 Self::node_conds(&start_name, &mut again, &mut conds);
+            } else if whole && start == 0 && !rels.is_empty() && !labels.is_empty() {
+                // `join a: A out R b` binds its own start, which keeps an
+                // optional pattern of one relationship one clause.
+                self.bound.insert(start_name.clone());
+                carried = Some((labels.iter().map(|l| id(l)).collect(), any_label));
+                Self::prop_conds(&start_name, props, &mut conds);
             } else {
                 self.bound.insert(start_name.clone());
                 out.push(Clause::Find(Find {
@@ -1191,8 +1383,8 @@ impl Cypher<'_> {
                     optional,
                     shortest,
                     from: id(&from_name),
-                    from_labels: Vec::new(),
-                    from_any_label: false,
+                    from_labels: carried.as_ref().map_or(Vec::new(), |c| c.0.clone()),
+                    from_any_label: carried.take().is_some_and(|c| c.1),
                     from_props: Vec::new(),
                     chain: false,
                     dir: Some(dir),
@@ -1204,6 +1396,7 @@ impl Cypher<'_> {
                     to_any_label,
                     to_props: Vec::new(),
                     path: path_var.as_deref().map(id),
+                    roles: None,
                     span,
                 }));
                 if let Some(name) = &rel_var {
@@ -1220,17 +1413,6 @@ impl Cypher<'_> {
             }
         }
 
-        let steps = out[first..]
-            .iter()
-            .filter(|c| !matches!(c, Clause::Hop(h) if h.chain))
-            .count();
-        if optional && steps != 1 {
-            return Err(self.unsupported(
-                span,
-                "an OPTIONAL MATCH of several patterns",
-                "Trail's `left join` is one chain; separate optional patterns would match piece by piece, which is not the same thing",
-            ));
-        }
         conds.extend(filter);
         if let Some(expr) = conds.into_iter().reduce(|a, b| binary(BinOp::And, a, b)) {
             out.push(Clause::Where { expr, span });
@@ -1276,22 +1458,31 @@ impl Cypher<'_> {
             }));
         }
         for (k, rel) in path.rels.into_iter().enumerate() {
-            let link = self.link(&path.nodes[k], rel, &path.nodes[k + 1], path.span)?;
+            let link = self.link(&path.nodes[k], rel, &path.nodes[k + 1], path.span, None)?;
             out.push(Clause::Link(link));
         }
         Ok(())
     }
 
-    fn link(&mut self, left: &Node, rel: Rel, right: &Node, span: Span) -> Res<Link> {
+    /// `step`: which step of a chained pattern this is, if it is one; the
+    /// ends then stay in the order written and `in` says which way.
+    fn link(
+        &mut self,
+        left: &Node,
+        rel: Rel,
+        right: &Node,
+        span: Span,
+        step: Option<usize>,
+    ) -> Res<Link> {
         let [ty] = rel.types.as_slice() else {
             return Err(self.expected("exactly one relationship type to create"));
         };
-        let (from, to) = match rel.dir {
-            Dir::Out => (left, right),
-            Dir::In => (right, left),
-            Dir::Any => {
+        let (from, to) = match (rel.dir, step) {
+            (Dir::Any, _) => {
                 return Err(self.expected("a direction (`->` or `<-`) on a created relationship"));
             }
+            (Dir::In, None) => (right, left),
+            _ => (left, right),
         };
         if let Some(var) = &rel.var {
             self.bound.insert(var.clone());
@@ -1313,8 +1504,20 @@ impl Cypher<'_> {
                 span,
             }
         };
+        let from = match step {
+            // A further step starts at the node the last one ended at.
+            Some(k) if k > 0 => NodeSpec {
+                var: from.var.as_deref().map(id),
+                labels: Vec::new(),
+                props: Vec::new(),
+                span,
+            },
+            _ => end(from),
+        };
         Ok(Link {
-            from: end(from),
+            chain: step.is_some_and(|k| k > 0),
+            reversed: step.is_some() && rel.dir == Dir::In,
+            from,
             ty: id(ty),
             rel_var: rel.var.as_deref().map(id),
             to: end(to),
@@ -1325,6 +1528,7 @@ impl Cypher<'_> {
 
     fn merge(&mut self, span: Span, out: &mut Vec<Clause>) -> Res<()> {
         let mut path = self.path()?;
+        let mut rest = Vec::new();
         let target = if path.rels.is_empty() {
             let node = path.nodes.remove(0);
             if node.var.as_ref().is_some_and(|v| self.bound.contains(v)) {
@@ -1347,15 +1551,23 @@ impl Cypher<'_> {
                 let described = !n.labels.is_empty() || !n.props.is_empty();
                 bound != described || (n.var.is_none() && !described)
             });
-            if path.rels.len() != 1 || !clear {
+            if !clear || path.var.is_some() || path.shortest != Shortest::No {
                 return Err(self.unsupported(
                     path.span,
                     "MERGE of this pattern",
-                    "Trail merges one relationship, whose new ends carry a label: `merge link a REL b: B {..}`",
+                    "in `merge link a REL b: B {..}` a new end carries a label or properties, and an end bound earlier carries neither",
                 ));
             }
-            let rel = path.rels.remove(0);
-            MergeTarget::Link(self.link(&path.nodes[0], rel, &path.nodes[1], span)?)
+            let chained = path.rels.len() > 1;
+            let mut links = Vec::new();
+            for (k, rel) in std::mem::take(&mut path.rels).into_iter().enumerate() {
+                let step = chained.then_some(k);
+                links.push(self.link(&path.nodes[k], rel, &path.nodes[k + 1], span, step)?);
+            }
+            let mut links = links.into_iter();
+            let first = links.next().expect("a pattern with relationships");
+            rest.extend(links);
+            MergeTarget::Link(first)
         };
         let mut on_create = Vec::new();
         let mut on_match = Vec::new();
@@ -1373,6 +1585,7 @@ impl Cypher<'_> {
         }
         out.push(Clause::Merge(Merge {
             target,
+            rest,
             on_create,
             on_match,
             span,
@@ -1487,26 +1700,24 @@ impl Cypher<'_> {
         }
         let mut yields = Vec::new();
         let mut filter = None;
+        let mut yield_all = false;
         if self.eat_kw("YIELD") {
-            if *self.peek() == Tok::Star {
-                return Err(self.unsupported(
-                    self.span(),
-                    "YIELD *",
-                    "list the fields to yield by name",
-                ));
-            }
-            loop {
-                let field = self.name("a field to yield")?;
-                let alias = if self.eat_kw("AS") {
-                    Some(self.name("a name after AS")?)
-                } else {
-                    None
-                };
-                self.bound
-                    .insert(alias.clone().unwrap_or_else(|| field.clone()));
-                yields.push((id(&field), alias.as_deref().map(id)));
-                if !self.eat(&Tok::Comma) {
-                    break;
+            if self.eat(&Tok::Star) {
+                yield_all = true;
+            } else {
+                loop {
+                    let field = self.name("a field to yield")?;
+                    let alias = if self.eat_kw("AS") {
+                        Some(self.name("a name after AS")?)
+                    } else {
+                        None
+                    };
+                    self.bound
+                        .insert(alias.clone().unwrap_or_else(|| field.clone()));
+                    yields.push((id(&field), alias.as_deref().map(id)));
+                    if !self.eat(&Tok::Comma) {
+                        break;
+                    }
                 }
             }
             if self.eat_kw("WHERE") {
@@ -1517,6 +1728,7 @@ impl Cypher<'_> {
             name: id(&name),
             args,
             yields,
+            yield_all,
             span,
         }));
         if let Some(expr) = filter {

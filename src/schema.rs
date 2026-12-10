@@ -5,12 +5,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 /// Property name to a free-form type description (`"string"`, `"int"`, ...).
 pub type Props = BTreeMap<String, String>;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Schema {
     #[serde(default)]
@@ -19,19 +19,47 @@ pub struct Schema {
     pub edges: Vec<Edge>,
     /// Extra function names to accept, beyond Cypher's built-ins: user
     /// functions that are called without a namespace.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub functions: Vec<String>,
+    /// Procedures `call` may use, beyond the database's own: what each
+    /// takes and what it yields.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub procedures: BTreeMap<String, Procedure>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Edge {
     #[serde(rename = "type")]
     pub ty: String,
     pub from: String,
     pub to: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub props: Props,
+    /// What the two ends are to each other, e.g. `parent` and `child` for
+    /// `PARENT_OF`. Where the labels cannot tell the ends apart, a join
+    /// must then name them: `join PARENT_OF(parent=a, child=b)`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roles: Option<Roles>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Roles {
+    pub from: String,
+    pub to: String,
+}
+
+/// `{"args": ["string", "int"], "yields": {"node": "node", "score": "float"}}`
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Procedure {
+    /// One type description per argument.
+    #[serde(default)]
+    pub args: Vec<String>,
+    /// Field name to type description.
+    #[serde(default)]
+    pub yields: Props,
 }
 
 impl Schema {
@@ -45,6 +73,14 @@ impl Schema {
                         edge.ty
                     ));
                 }
+            }
+            if let Some(roles) = &edge.roles
+                && roles.from == roles.to
+            {
+                return Err(format!(
+                    "edge `{}` gives both ends the role `{}`; they need different names",
+                    edge.ty, roles.from
+                ));
             }
         }
         Ok(schema)
@@ -78,5 +114,14 @@ impl Edge {
     /// `ACTED_IN: Person -> Movie`
     pub fn shape(&self) -> String {
         format!("{}: {} -> {}", self.ty, self.from, self.to)
+    }
+
+    /// `PARENT_OF(parent=a, child=b)`, for an edge with named ends.
+    pub fn role_form(&self, from: &str, to: &str) -> Option<String> {
+        let roles = self.roles.as_ref()?;
+        Some(format!(
+            "{}({}={from}, {}={to})",
+            self.ty, roles.from, roles.to
+        ))
     }
 }

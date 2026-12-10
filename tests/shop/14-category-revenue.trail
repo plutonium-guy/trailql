@@ -1,5 +1,5 @@
 join o: Order {status: "delivered"} CONTAINS p as line
 join p IN_CATEGORY c
-join c SUBCATEGORY_OF parent
+join SUBCATEGORY_OF(child=c, parent=parent)
 select parent.name, sum(line.quantity * p.price) as revenue
 order by parent.name

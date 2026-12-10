@@ -12,11 +12,13 @@
     { "type": "PLACED", "from": "Customer", "to": "Order" },
     { "type": "CONTAINS", "from": "Order", "to": "Product", "props": { "quantity": "int" } },
     { "type": "IN_CATEGORY", "from": "Product", "to": "Category" },
-    { "type": "SUBCATEGORY_OF", "from": "Category", "to": "Category" },
+    { "type": "SUBCATEGORY_OF", "from": "Category", "to": "Category",
+      "roles": { "from": "child", "to": "parent" } },
     { "type": "SUPPLIED_BY", "from": "Product", "to": "Supplier" },
     { "type": "WROTE", "from": "Customer", "to": "Review" },
     { "type": "ABOUT", "from": "Review", "to": "Product" },
-    { "type": "REFERRED", "from": "Customer", "to": "Customer" },
+    { "type": "REFERRED", "from": "Customer", "to": "Customer",
+      "roles": { "from": "referrer", "to": "referred" } },
     { "type": "STOCKS", "from": "Warehouse", "to": "Product", "props": { "units": "int" } }
   ]
 }

@@ -155,6 +155,8 @@ pub enum Tok {
     Ge,
     /// `=~`, Cypher's spelling of `matches`.
     RegexEq,
+    /// `!`, which only Cypher's label expressions use.
+    Bang,
     Eof,
 }
 
@@ -232,7 +234,11 @@ pub fn lex_with(src: &str, keywords: bool) -> Result<Vec<Token>, Diagnostic> {
                 }
             }
         } else if c.is_ascii_digit() {
-            while i < bytes.len() && bytes[i].is_ascii_digit() {
+            // `1_000_000` reads as it does in Python.
+            while i < bytes.len()
+                && (bytes[i].is_ascii_digit()
+                    || (bytes[i] == b'_' && bytes.get(i + 1).is_some_and(|b| b.is_ascii_digit())))
+            {
                 i += 1;
             }
             // `1e3`, `1.5e-3`: an exponent makes it a float.
@@ -257,11 +263,11 @@ pub fn lex_with(src: &str, keywords: bool) -> Result<Vec<Token>, Diagnostic> {
                 while i < bytes.len() && bytes[i].is_ascii_digit() {
                     i += 1;
                 }
-                Tok::Float(src[start..i].to_string())
+                Tok::Float(src[start..i].replace('_', ""))
             } else if is_float {
-                Tok::Float(src[start..i].to_string())
+                Tok::Float(src[start..i].replace('_', ""))
             } else {
-                Tok::Int(src[start..i].to_string())
+                Tok::Int(src[start..i].replace('_', ""))
             }
         } else if c == b'"' || c == b'\'' {
             i += 1;
@@ -359,6 +365,7 @@ pub fn lex_with(src: &str, keywords: bool) -> Result<Vec<Token>, Diagnostic> {
                 (b'/', _) => (Tok::Slash, 1),
                 (b'%', _) => (Tok::Percent, 1),
                 (b'|', _) => (Tok::Pipe, 1),
+                (b'!', _) => (Tok::Bang, 1),
                 _ => {
                     let ch = src[i..].chars().next().unwrap_or('?');
                     let hint = match ch {

@@ -1,0 +1,3 @@
+from a: Category, b: Category
+where a.name < b.name
+select count(*) as pairs

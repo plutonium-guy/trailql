@@ -1,4 +1,4 @@
 from a: Customer {name: "Dev"}
 from b: Customer {name: "Eli"}
 shortest join a any REFERRED b path p
-select length(p), [n in nodes(p) | n.name] as names
+select length(p), [n.name for n in nodes(p)] as names

@@ -1,2 +1,2 @@
 each xs in [[10, 20, 30, 40]]
-select xs[0] as first, xs[-1] as last, xs[1..3] as mid, xs[..2] as head, xs[2..] as tail, [x in xs where x > 15 | x / 10] as comp, any(x in xs where x > 35) as some, all(x in xs where x > 5) as every, none(x in xs where x > 100) as no, single(x in xs where x = 20) as one, {a: 1, b: "two"}.b as field, size(xs) as n
+select xs[0] as first, xs[-1] as last, xs[1..3] as mid, xs[..2] as head, xs[2..] as tail, [x / 10 for x in xs if x > 15] as comp, any(x > 35 for x in xs) as some, all(x > 5 for x in xs) as every, none(x > 100 for x in xs) as no, single(x = 20 for x in xs) as one, {a: 1, b: "two"}.b as field, size(xs) as n

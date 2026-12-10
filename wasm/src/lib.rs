@@ -73,6 +73,7 @@ pub fn trail_to_cypher(
         allow_call,
         allow_load,
         allow_schema,
+        ..Options::default()
     };
     report(trailql::compile_with(src, schema.as_ref(), options), src)
 }

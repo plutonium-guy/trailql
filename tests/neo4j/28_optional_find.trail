@@ -1,5 +1,7 @@
 from p: Person
 where p.name = "Tom Hanks"
-left join g: Genre
-where g.name = "Horror"
+left join (
+  from g: Genre
+  where g.name = "Horror"
+)
 select p.name, g.name

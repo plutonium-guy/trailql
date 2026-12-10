@@ -1,5 +1,5 @@
 from top: Category {name: "Electronics"}
-join sub SUBCATEGORY_OF top
+join SUBCATEGORY_OF(child=sub, parent=top)
 join p IN_CATEGORY sub
 select sub, p
 order by p.name

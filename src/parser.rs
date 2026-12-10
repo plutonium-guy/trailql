@@ -484,7 +484,10 @@ impl Parser<'_> {
             }
             Kw::Link => {
                 self.bump();
-                Ok(Clause::Link(self.link_spec(start)?))
+                let mut links = self.link_spec(start)?.into_iter();
+                let first = links.next().expect("a link has at least one step");
+                self.pending.extend(links.map(Clause::Link));
+                Ok(Clause::Link(first))
             }
             Kw::Merge => {
                 self.bump();
@@ -589,17 +592,28 @@ impl Parser<'_> {
                 .unexpected("a variable name")
                 .hint("Trail has no `(x:Label)` patterns; write `from x: Label`"));
         }
-        let var = self.ident("a variable name")?;
-        let (labels, any_label) = self.labels_expr()?;
-        let props = self.props()?;
-        Ok(Clause::Find(Find {
-            optional,
-            var,
-            labels,
-            any_label,
-            props,
-            span: start.to(self.prev_span()),
-        }))
+        // `from a: A, b: B` binds each in turn, as SQL lists tables.
+        let mut finds = Vec::new();
+        loop {
+            let at = if finds.is_empty() { start } else { self.span() };
+            let var = self.ident("a variable name")?;
+            let (labels, any_label) = self.labels_expr()?;
+            let props = self.props()?;
+            finds.push(Clause::Find(Find {
+                optional,
+                var,
+                labels,
+                any_label,
+                props,
+                span: at.to(self.prev_span()),
+            }));
+            if !self.eat(&Tok::Comma) {
+                break;
+            }
+        }
+        let first = finds.remove(0);
+        self.pending.extend(finds);
+        Ok(first)
     }
 
     /// Whether a relationship step starts here, rather than the next clause.
@@ -620,7 +634,17 @@ impl Parser<'_> {
     /// `join b: Label`, which is `from b: Label`.
     fn hop(&mut self, start: Span, optional: bool, shortest: Shortest) -> Res<Clause> {
         if *self.peek() == Tok::LParen {
+            let grouped = matches!(
+                self.nth(1),
+                Tok::Kw(Kw::From | Kw::Find | Kw::Join | Kw::Hop)
+            ) || self.is_word(1, "repeat");
+            if grouped && shortest == Shortest::No {
+                return self.group(start, optional);
+            }
             return Err(self.unexpected("a variable name").hint(NO_ARROWS));
+        }
+        if self.starts_roles() {
+            return self.hop_roles(start, optional, shortest);
         }
         let mut from = self.ident("the variable to join from")?;
         let (mut from_labels, mut from_any_label) = self.labels_expr()?;
@@ -713,6 +737,7 @@ impl Parser<'_> {
                 to_any_label,
                 to_props,
                 path: None,
+                roles: None,
                 span: step_start.to(self.prev_span()),
             });
             if !self.starts_step(false) {
@@ -734,6 +759,130 @@ impl Parser<'_> {
         let first = steps.next().expect("a join has at least one step");
         self.pending.extend(steps.map(Clause::Hop));
         Ok(Clause::Hop(first))
+    }
+
+    /// `REL(role=a, role=b)` or `REL*1..3(role=a, role=b)` starts here.
+    fn starts_roles(&self) -> bool {
+        if !matches!(self.peek(), Tok::Ident(_)) {
+            return false;
+        }
+        let mut n = 1;
+        if *self.nth(n) == Tok::Star {
+            n += 1;
+            while matches!(self.nth(n), Tok::Int(_) | Tok::DotDot) {
+                n += 1;
+            }
+        }
+        *self.nth(n) == Tok::LParen
+            && matches!(self.nth(n + 1), Tok::Ident(_))
+            && *self.nth(n + 2) == Tok::Eq
+    }
+
+    /// `join PARENT_OF(parent=a, child=b)`: the ends by the schema's names
+    /// for them, in either order.
+    fn hop_roles(&mut self, start: Span, optional: bool, shortest: Shortest) -> Res<Clause> {
+        let ty = self.ident("a relationship type")?;
+        let range = if self.eat(&Tok::Star) {
+            Some(self.range()?)
+        } else {
+            None
+        };
+        self.expect(Tok::LParen, "`(`")?;
+        let mut ends = Vec::new();
+        for i in 0..2 {
+            if i == 1 {
+                self.expect(Tok::Comma, "`,` and the other end")?;
+            }
+            let role = self.ident("the name of an end, e.g. `parent`")?;
+            self.expect(Tok::Eq, "`=` and the node")?;
+            let var = self.ident("a variable (or `_` for none)")?;
+            let (labels, any_label) = self.labels_expr()?;
+            let props = self.props()?;
+            ends.push((role, var, labels, any_label, props));
+        }
+        if *self.peek() == Tok::Comma {
+            return Err(self
+                .unexpected("`)`")
+                .hint("a relationship has two ends: `join REL(role=a, role=b)`"));
+        }
+        self.expect(Tok::RParen, "`)`")?;
+        let rel_var = if self.eat_kw(Kw::As) {
+            Some(self.ident("a name for the relationship")?)
+        } else {
+            None
+        };
+        let path = if self.is_word(0, "path") && matches!(self.nth(1), Tok::Ident(_)) {
+            self.bump();
+            Some(self.ident("a name for the path")?)
+        } else {
+            None
+        };
+        let (to_role, to, to_labels, to_any_label, to_props) = ends.pop().expect("two ends");
+        let (from_role, from, from_labels, from_any_label, from_props) =
+            ends.pop().expect("two ends");
+        Ok(Clause::Hop(Hop {
+            optional,
+            shortest,
+            from,
+            from_labels,
+            from_any_label,
+            from_props,
+            chain: false,
+            dir: None,
+            types: vec![ty],
+            rel_var,
+            range,
+            to: (to.name != "_").then_some(to),
+            to_labels,
+            to_any_label,
+            to_props,
+            path,
+            roles: Some((from_role, to_role)),
+            span: start.to(self.prev_span()),
+        }))
+    }
+
+    /// `join ( from a: A  join a R b  where ... )`, after `join`.
+    fn group(&mut self, start: Span, optional: bool) -> Res<Clause> {
+        self.bump();
+        let mut body = Vec::new();
+        while !matches!(self.peek(), Tok::RParen | Tok::Eof) {
+            self.clause_into(&mut body)?;
+        }
+        self.expect(Tok::RParen, "`)` to close `join (`")?;
+        let mut filtered = false;
+        for clause in &body {
+            let ok = match clause {
+                Clause::Find(f) => !f.optional && !filtered,
+                Clause::Hop(h) => !h.optional && !filtered,
+                Clause::Repeat(r) => !r.optional && !filtered,
+                Clause::Where { .. } => {
+                    filtered = true;
+                    true
+                }
+                _ => false,
+            };
+            if !ok {
+                return Err(Diagnostic::new(
+                    "E101",
+                    clause.span(),
+                    "inside `join ( ... )` go `from`, `join` and `repeat` clauses, then `where`",
+                )
+                .hint("the bracket is one pattern matched whole; put anything else after it"));
+            }
+        }
+        if !body.iter().any(|c| !matches!(c, Clause::Where { .. })) {
+            return Err(Diagnostic::new(
+                "E101",
+                start,
+                "`join ( ... )` needs at least one `from` or `join` inside",
+            ));
+        }
+        Ok(Clause::Group(Group {
+            optional,
+            body,
+            span: start.to(self.prev_span()),
+        }))
     }
 
     /// `repeat a to b *1..3 ( join x KNOWS y where ... ) [path p]`
@@ -897,17 +1046,22 @@ impl Parser<'_> {
         self.expect(Tok::RParen, "`)`")?;
 
         let mut yields = Vec::new();
+        let mut yield_all = false;
         if self.eat_kw(Kw::Yield) {
-            loop {
-                let field = self.ident("a result field to yield")?;
-                let alias = if self.eat_kw(Kw::As) {
-                    Some(self.ident("a name after `as`")?)
-                } else {
-                    None
-                };
-                yields.push((field, alias));
-                if !self.eat(&Tok::Comma) {
-                    break;
+            if self.eat(&Tok::Star) {
+                yield_all = true;
+            } else {
+                loop {
+                    let field = self.ident("a result field to yield")?;
+                    let alias = if self.eat_kw(Kw::As) {
+                        Some(self.ident("a name after `as`")?)
+                    } else {
+                        None
+                    };
+                    yields.push((field, alias));
+                    if !self.eat(&Tok::Comma) {
+                        break;
+                    }
                 }
             }
         }
@@ -915,6 +1069,7 @@ impl Parser<'_> {
             name,
             args,
             yields,
+            yield_all,
             span: start.to(self.prev_span()),
         }))
     }
@@ -969,66 +1124,102 @@ impl Parser<'_> {
         })
     }
 
-    fn link_spec(&mut self, start: Span) -> Res<Link> {
+    /// `link a REL b`, or a chain `link a R1 b R2 c`: one link per step.
+    fn link_spec(&mut self, start: Span) -> Res<Vec<Link>> {
+        const ARROWS: &str = "Trail has no arrow patterns; write `link a REL b` to create a -> b";
         if matches!(self.peek(), Tok::LParen) {
-            return Err(self
-                .unexpected("a node")
-                .hint("Trail has no arrow patterns; write `link a REL b` to create a -> b"));
+            return Err(self.unexpected("a node").hint(ARROWS));
         }
-        let from = self.node_spec(self.span())?;
-        if matches!(self.peek(), Tok::Kw(Kw::Out | Kw::In | Kw::Any)) {
-            return Err(self.unexpected("a relationship type").hint(
-                "`link a REL b` always creates a -> b; to point the other way, swap the two names",
-            ));
-        }
-        if matches!(self.peek(), Tok::Minus | Tok::Lt | Tok::LBracket) {
-            return Err(self
-                .unexpected("a relationship type")
-                .hint("Trail has no arrow patterns; write `link a REL b` to create a -> b"));
-        }
-        let ty = self.ident("a relationship type")?;
-        let rel_var = if self.eat_kw(Kw::As) {
-            Some(self.ident("a name for the relationship")?)
-        } else {
-            None
-        };
-        // After a bare name, `{...}` describes the relationship. A labelled
-        // end is a new node and takes the first `{...}` as its own.
-        let to_start = self.span();
-        let to_var = self.optional_name("the node the relationship ends at")?;
-        let to_labels = self.labels()?;
-        let to_props = if to_labels.is_empty() {
-            Vec::new()
-        } else {
-            self.props()?
-        };
-        let to = NodeSpec {
-            var: to_var,
-            labels: to_labels,
-            props: to_props,
-            span: to_start.to(self.prev_span()),
-        };
-        let props = self.props()?;
-        let rel_var = match rel_var {
-            None if *self.peek() == Tok::Kw(Kw::As) => {
-                self.bump();
-                Some(self.ident("a name for the relationship")?)
+        let mut from = self.node_spec(self.span())?;
+        let mut links: Vec<Link> = Vec::new();
+        loop {
+            let step_start = if links.is_empty() { start } else { self.span() };
+            if *self.peek() == Tok::Kw(Kw::Any) {
+                return Err(self.unexpected("a relationship type").hint(
+                    "a created relationship has one direction: `link a REL b` is a -> b, `link a in REL b` is b -> a",
+                ));
             }
-            other => other,
-        };
-        Ok(Link {
-            from,
-            ty,
-            rel_var,
-            to,
-            props,
-            span: start.to(self.prev_span()),
-        })
+            let reversed = self.eat_kw(Kw::In);
+            if !reversed {
+                self.eat_kw(Kw::Out);
+            }
+            if matches!(self.peek(), Tok::Minus | Tok::Lt | Tok::LBracket) {
+                return Err(self.unexpected("a relationship type").hint(ARROWS));
+            }
+            let ty = self.ident("a relationship type")?;
+            let rel_var = if self.eat_kw(Kw::As) {
+                Some(self.ident("a name for the relationship")?)
+            } else {
+                None
+            };
+            // After a bare name, `{...}` describes the relationship. A
+            // labelled end is a new node and takes the first `{...}` as its
+            // own.
+            let to_start = self.span();
+            let to_var = self.optional_name("the node the relationship ends at")?;
+            let to_labels = self.labels()?;
+            let to_props = if to_labels.is_empty() {
+                Vec::new()
+            } else {
+                self.props()?
+            };
+            let to = NodeSpec {
+                var: to_var,
+                labels: to_labels,
+                props: to_props,
+                span: to_start.to(self.prev_span()),
+            };
+            let props = self.props()?;
+            let rel_var = match rel_var {
+                None if *self.peek() == Tok::Kw(Kw::As) => {
+                    self.bump();
+                    Some(self.ident("a name for the relationship")?)
+                }
+                other => other,
+            };
+            // The next step, if any, starts at this one's end.
+            let next = NodeSpec {
+                var: to.var.clone(),
+                labels: Vec::new(),
+                props: Vec::new(),
+                span: to.span,
+            };
+            links.push(Link {
+                chain: !links.is_empty(),
+                reversed,
+                from: std::mem::replace(&mut from, next),
+                ty,
+                rel_var,
+                to,
+                props,
+                span: step_start.to(self.prev_span()),
+            });
+            let more = match self.peek() {
+                Tok::Kw(Kw::In | Kw::Out) => true,
+                Tok::Ident(word) => word != "on" && !self.clause_word(),
+                _ => false,
+            };
+            if !more {
+                break;
+            }
+        }
+        // One link has one spelling: first -> second.
+        if let [only] = links.as_mut_slice()
+            && only.reversed
+        {
+            std::mem::swap(&mut only.from, &mut only.to);
+            only.reversed = false;
+        }
+        Ok(links)
     }
 
     fn merge(&mut self, start: Span) -> Res<Clause> {
+        let mut rest = Vec::new();
         let target = if self.eat_kw(Kw::Link) {
-            MergeTarget::Link(self.link_spec(start)?)
+            let mut links = self.link_spec(start)?.into_iter();
+            let first = links.next().expect("a link has at least one step");
+            rest.extend(links);
+            MergeTarget::Link(first)
         } else {
             MergeTarget::Node(self.node_spec(start)?)
         };
@@ -1048,6 +1239,7 @@ impl Parser<'_> {
         }
         Ok(Clause::Merge(Merge {
             target,
+            rest,
             on_create,
             on_match,
             span: start.to(self.prev_span()),
@@ -1084,7 +1276,33 @@ impl Parser<'_> {
 
     // Expressions, loosest binding first.
 
+    /// A whole expression. `a if cond else b` is Python's spelling of
+    /// `case when cond then a else b end`.
     fn expr(&mut self) -> Res<Expr> {
+        let value = self.or_expr()?;
+        if !self.is_word(0, "if") {
+            return Ok(value);
+        }
+        self.bump();
+        let cond = self.or_expr()?;
+        if !self.eat_kw(Kw::Else) {
+            return Err(self
+                .unexpected("`else`")
+                .hint("write `a if condition else b`, or `case when condition then a end`"));
+        }
+        let other = self.expr()?;
+        let span = value.span.to(other.span);
+        Ok(Expr {
+            kind: ExprKind::Case {
+                subject: None,
+                arms: vec![(cond, value)],
+                default: Some(Box::new(other)),
+            },
+            span,
+        })
+    }
+
+    fn or_expr(&mut self) -> Res<Expr> {
         let mut lhs = self.xor()?;
         while self.eat_kw(Kw::Or) {
             let rhs = self.xor()?;
@@ -1188,7 +1406,7 @@ impl Parser<'_> {
             Tok::Kw(Kw::Is) => {
                 self.bump();
                 let negated = self.eat_kw(Kw::Not);
-                if self.eat_kw(Kw::Null) {
+                if self.eat_kw(Kw::Null) || self.eat_word("None") {
                     let span = lhs.span.to(self.prev_span());
                     return Ok(Expr {
                         kind: ExprKind::IsNull {
@@ -1215,8 +1433,24 @@ impl Parser<'_> {
             _ => return Ok(lhs),
         };
         self.bump();
-        let rhs = self.additive()?;
-        Ok(binary(op, lhs, rhs))
+        let mut rhs = self.additive()?;
+        let mut whole = binary(op, lhs, rhs.clone());
+        // `1 < x < 5`: each neighbouring pair is compared, as in Python.
+        loop {
+            let op = match self.peek() {
+                Tok::Eq => BinOp::Eq,
+                Tok::Ne => BinOp::Ne,
+                Tok::Lt => BinOp::Lt,
+                Tok::Le => BinOp::Le,
+                Tok::Gt => BinOp::Gt,
+                Tok::Ge => BinOp::Ge,
+                _ => return Ok(whole),
+            };
+            self.bump();
+            let next = self.additive()?;
+            whole = binary(BinOp::And, whole, binary(op, rhs, next.clone()));
+            rhs = next;
+        }
     }
 
     /// What follows `in`. SQL's `in (1, 2, 3)` is read as the list.
@@ -1334,7 +1568,14 @@ impl Parser<'_> {
 
     fn power(&mut self) -> Res<Expr> {
         let mut lhs = self.unary()?;
-        while self.eat(&Tok::Caret) {
+        loop {
+            // `**` is accepted for `^`.
+            if *self.peek() == Tok::Star && *self.nth(1) == Tok::Star {
+                self.bump();
+            } else if *self.peek() != Tok::Caret {
+                break;
+            }
+            self.bump();
             let rhs = self.unary()?;
             lhs = binary(BinOp::Pow, lhs, rhs);
         }
@@ -1415,12 +1656,13 @@ impl Parser<'_> {
                     span: expr.span.to(end),
                 };
             } else if self.eat(&Tok::LBracket) {
-                let kind = if self.eat(&Tok::DotDot) {
+                // `xs[1..3]`; Python's `xs[1:3]` is accepted.
+                let kind = if self.eat(&Tok::DotDot) || self.eat(&Tok::Colon) {
                     let hi = self.slice_end()?;
                     ExprKind::Slice(Box::new(expr.clone()), None, hi)
                 } else {
                     let lo = self.expr()?;
-                    if self.eat(&Tok::DotDot) {
+                    if self.eat(&Tok::DotDot) || self.eat(&Tok::Colon) {
                         let hi = self.slice_end()?;
                         ExprKind::Slice(Box::new(expr.clone()), Some(Box::new(lo)), hi)
                     } else {
@@ -1519,16 +1761,17 @@ impl Parser<'_> {
             Tok::Ident(name) => {
                 self.bump();
                 if *self.peek() != Tok::LParen {
-                    return Ok(Expr {
-                        kind: ExprKind::Var(name),
-                        span,
-                    });
+                    // Python's spellings of the three constants.
+                    let kind = match name.as_str() {
+                        "True" => ExprKind::Bool(true),
+                        "False" => ExprKind::Bool(false),
+                        "None" => ExprKind::Null,
+                        _ => ExprKind::Var(name),
+                    };
+                    return Ok(Expr { kind, span });
                 }
                 self.bump();
-                let is_quantifier = matches!(name.as_str(), "all" | "none" | "single")
-                    && matches!(self.peek(), Tok::Ident(_))
-                    && *self.nth(1) == Tok::Kw(Kw::In);
-                if is_quantifier {
+                if matches!(name.as_str(), "all" | "none" | "single") {
                     return self.quantifier(&name, span);
                 }
                 if name == "count" && self.starts_pattern(0) {
@@ -1552,7 +1795,19 @@ impl Parser<'_> {
     }
 
     /// A function call, after its `(`.
-    fn call_rest(&mut self, name: Ident) -> Res<Expr> {
+    fn call_rest(&mut self, mut name: Ident) -> Res<Expr> {
+        // Python's names for five conversions.
+        let cypher = match name.name.as_str() {
+            "len" => Some("size"),
+            "str" => Some("toString"),
+            "int" => Some("toInteger"),
+            "float" => Some("toFloat"),
+            "bool" => Some("toBoolean"),
+            _ => None,
+        };
+        if let Some(cypher) = cypher {
+            name.name = cypher.to_string();
+        }
         let mut args = Vec::new();
         let mut distinct = false;
         let mut star = false;
@@ -1582,35 +1837,60 @@ impl Parser<'_> {
 
     /// A list literal or comprehension, after its `[`.
     fn list(&mut self, start: Span) -> Res<Expr> {
-        if matches!(self.peek(), Tok::Ident(_)) && *self.nth(1) == Tok::Kw(Kw::In) {
-            let var = self.ident("a name")?;
-            self.bump();
-            let list = Box::new(self.expr()?);
-            let pred = if self.eat_kw(Kw::Where) {
-                Some(Box::new(self.expr()?))
-            } else {
-                None
-            };
-            let value = if self.eat(&Tok::Pipe) {
-                Some(Box::new(self.expr()?))
-            } else {
-                None
-            };
-            let end = self.expect(Tok::RBracket, "`]`")?;
-            return Ok(Expr {
-                kind: ExprKind::ListComp {
-                    var,
-                    list,
-                    pred,
-                    value,
-                },
-                span: start.to(end),
-            });
-        }
         let mut items = Vec::new();
         if *self.peek() != Tok::RBracket {
             loop {
                 items.push(self.expr()?);
+                // `[x * 2 for x in xs if x > 1]`
+                if items.len() == 1 && self.is_word(0, "for") {
+                    self.bump();
+                    let var = self.ident("a name for each item")?;
+                    self.expect(Tok::Kw(Kw::In), "`in`")?;
+                    let list = Box::new(self.or_expr()?);
+                    let pred = if self.eat_word("if") {
+                        Some(Box::new(self.or_expr()?))
+                    } else {
+                        None
+                    };
+                    let end = self.expect(Tok::RBracket, "`]`")?;
+                    let value = items.pop().expect("one item");
+                    let same = matches!(&value.kind, ExprKind::Var(v) if *v == var.name);
+                    return Ok(Expr {
+                        kind: ExprKind::ListComp {
+                            var,
+                            list,
+                            pred,
+                            value: (!same).then(|| Box::new(value)),
+                        },
+                        span: start.to(end),
+                    });
+                }
+                // The older `[x in xs where x > 1 | x * 2]`.
+                if items.len() == 1
+                    && matches!(self.peek(), Tok::Kw(Kw::Where) | Tok::Pipe | Tok::RBracket)
+                    && let Some((var, list)) = each_in(&items[0])
+                {
+                    let pred = if self.eat_kw(Kw::Where) {
+                        Some(Box::new(self.expr()?))
+                    } else {
+                        None
+                    };
+                    let value = if self.eat(&Tok::Pipe) {
+                        Some(Box::new(self.expr()?))
+                    } else {
+                        None
+                    };
+                    let end = self.expect(Tok::RBracket, "`]`")?;
+                    return Ok(Expr {
+                        kind: ExprKind::ListComp {
+                            var,
+                            list: Box::new(list),
+                            pred,
+                            value,
+                        },
+                        span: start.to(end),
+                    });
+                }
                 if !self.eat(&Tok::Comma) {
                     break;
                 }
@@ -1655,25 +1935,45 @@ impl Parser<'_> {
         })
     }
 
-    /// `x in list where pred)`, after the `(`.
+    /// `cond for x in list)`, after the `(`. The older `x in list where
+    /// cond)` is accepted too.
     fn quantifier(&mut self, kind: &str, start: Span) -> Res<Expr> {
-        let var = self.ident("a name for each item")?;
-        self.expect(Tok::Kw(Kw::In), "`in`")?;
-        let list = Box::new(self.expr()?);
-        if *self.peek() != Tok::Kw(Kw::Where) {
-            return Err(self
-                .unexpected("`where`")
-                .hint(format!("write `{kind}(x in list where <condition>)`")));
-        }
-        self.bump();
-        let pred = Box::new(self.expr()?);
+        let hint = format!("write `{kind}(<condition> for x in list)`");
+        let test = self.expr()?;
+        let (var, list, pred) = if self.eat_word("for") {
+            let var = self.ident("a name for each item")?;
+            self.expect(Tok::Kw(Kw::In), "`in`")?;
+            let list = self.or_expr()?;
+            // `if` narrows the items the test is asked of.
+            let pred = if self.eat_word("if") {
+                let only = self.or_expr()?;
+                if kind == "all" {
+                    let span = only.span;
+                    let not = Expr {
+                        kind: ExprKind::Unary(UnOp::Not, Box::new(only)),
+                        span,
+                    };
+                    binary(BinOp::Or, not, test)
+                } else {
+                    binary(BinOp::And, only, test)
+                }
+            } else {
+                test
+            };
+            (var, list, pred)
+        } else if let (Some((var, list)), true) = (each_in(&test), self.eat_kw(Kw::Where)) {
+            // The older `any(x in xs where x > 1)`.
+            (var, list, self.expr()?)
+        } else {
+            return Err(self.unexpected("`for`").hint(hint));
+        };
         let end = self.expect(Tok::RParen, "`)`")?;
         Ok(Expr {
             kind: ExprKind::Quantifier {
                 kind: kind.to_string(),
                 var,
-                list,
-                pred,
+                list: Box::new(list),
+                pred: Box::new(pred),
             },
             span: start.to(end),
         })
@@ -1914,6 +2214,21 @@ impl Parser<'_> {
             span: start.to(self.prev_span()),
         }))
     }
+}
+
+/// `x in xs`, taken apart: the head of a comprehension in Cypher's order.
+fn each_in(expr: &Expr) -> Option<(Ident, Expr)> {
+    let ExprKind::Binary(BinOp::In, lhs, rhs) = &expr.kind else {
+        return None;
+    };
+    let ExprKind::Var(name) = &lhs.kind else {
+        return None;
+    };
+    let var = Ident {
+        name: name.clone(),
+        span: lhs.span,
+    };
+    Some((var, (**rhs).clone()))
 }
 
 fn binary(op: BinOp, lhs: Expr, rhs: Expr) -> Expr {

@@ -21,6 +21,17 @@ pub struct Options {
     pub allow_load: bool,
     /// Permit schema commands: creating and dropping indexes and constraints.
     pub allow_schema: bool,
+    /// Which database the Cypher is for.
+    pub dialect: Dialect,
+}
+
+/// The Cypher a database accepts differs at the edges: shortest paths,
+/// loading files, a few tests.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Dialect {
+    #[default]
+    Neo4j,
+    Memgraph,
 }
 
 impl Options {
@@ -30,6 +41,7 @@ impl Options {
         allow_call: true,
         allow_load: true,
         allow_schema: true,
+        dialect: Dialect::Neo4j,
     };
 }
 
@@ -42,9 +54,17 @@ pub struct Checked {
     empty_before: HashSet<usize>,
     /// The outer variables each `sub` can see, keyed by where it starts.
     imports: HashMap<usize, Vec<String>>,
+    /// `r is REL` tests (by start position) whose subject is a relationship.
+    rel_tests: HashSet<usize>,
+    pub(crate) dialect: Dialect,
 }
 
 impl Checked {
+    /// Whether this `x is Name` test asks a relationship for its type.
+    pub fn is_rel_test(&self, test: &Expr) -> bool {
+        self.rel_tests.contains(&test.span.start)
+    }
+
     /// Whether any variable exists when this clause starts.
     pub fn has_scope(&self, clause: &Clause) -> bool {
         !self.empty_before.contains(&clause.span().start)
@@ -276,6 +296,8 @@ enum Kind {
     Node(Vec<String>),
     /// A single relationship, with its candidate types.
     Rel(Vec<String>),
+    /// The relationships of a variable-length join: a list of them.
+    Rels(Vec<String>),
     /// Anything else: a scalar, a list, a path, an aggregate.
     Value,
 }
@@ -313,13 +335,17 @@ pub fn check(
         sort_scope: Scope::new(),
         phase: Phase::Start,
         last_to: Vec::new(),
+        last_link: Vec::new(),
         in_repeat: false,
+        rel_tests: HashSet::new(),
     };
     let returns: Vec<Option<&Projection>> = query.parts.iter().map(|p| cx.part(p)).collect();
     let checked = Checked {
         dirs: cx.dirs,
         empty_before: cx.empty_before,
         imports: cx.imports,
+        rel_tests: cx.rel_tests,
+        dialect: options.dialect,
     };
     let mut errs = cx.errs;
 
@@ -387,8 +413,11 @@ struct Checker<'a> {
     /// The labels of the node the last `join` ended at, for a chained step
     /// that continues from it without a name.
     last_to: Vec<String>,
+    /// The same for `link`.
+    last_link: Vec<String>,
     /// Inside `repeat (...)`, where the first `join` starts from a new name.
     in_repeat: bool,
+    rel_tests: HashSet<usize>,
 }
 
 impl Checker<'_> {
@@ -492,6 +521,18 @@ impl Checker<'_> {
                     self.open(clause);
                     self.repeat(r);
                 }
+                Clause::Group(g) => {
+                    self.open(clause);
+                    for inner in &g.body {
+                        match inner {
+                            Clause::Find(f) => self.find(f),
+                            Clause::Hop(h) => self.hop(h),
+                            Clause::Repeat(r) => self.repeat(r),
+                            Clause::Where { expr, .. } => self.expr_here(expr, false),
+                            _ => {}
+                        }
+                    }
+                }
                 Clause::Return(p) => {
                     if returned.is_some() {
                         self.errs.push(
@@ -531,7 +572,8 @@ impl Checker<'_> {
                 Clause::Each { var, list, .. } => {
                     self.open(clause);
                     self.expr_here(list, false);
-                    self.bind(var, Kind::Value);
+                    let kind = item_kind(list, &self.scope);
+                    self.bind(var, kind);
                 }
                 Clause::Call(c) => {
                     self.open(clause);
@@ -548,9 +590,7 @@ impl Checker<'_> {
                     for arg in &c.args {
                         self.expr_here(arg, false);
                     }
-                    for (field, alias) in &c.yields {
-                        self.bind(alias.as_ref().unwrap_or(field), Kind::Value);
-                    }
+                    self.call(c);
                 }
                 Clause::Create(n) => {
                     self.write(clause, &mut wrote);
@@ -565,6 +605,9 @@ impl Checker<'_> {
                     match &m.target {
                         MergeTarget::Node(n) => self.node_spec(n),
                         MergeTarget::Link(l) => self.link(l),
+                    }
+                    for step in &m.rest {
+                        self.link(step);
                     }
                     self.set_items(&m.on_create);
                     self.set_items(&m.on_match);
@@ -720,6 +763,18 @@ impl Checker<'_> {
                             .hint("run it separately from other clauses"),
                         );
                     }
+                    if self.options.dialect == Dialect::Memgraph
+                        && matches!(a.kind, AdminKind::DropIndex(_) | AdminKind::DropConstraint(_))
+                    {
+                        self.errs.push(
+                            Diagnostic::new(
+                                "E229",
+                                a.span,
+                                format!("`{}` by name is not available on Memgraph", a.kind.keyword()),
+                            )
+                            .hint("Memgraph drops an index or constraint by what it is on; run that command directly"),
+                        );
+                    }
                     if let AdminKind::CreateIndex { target, .. }
                     | AdminKind::CreateConstraint { target, .. } = &a.kind
                     {
@@ -747,6 +802,140 @@ impl Checker<'_> {
         }
 
         (returned, wrote)
+    }
+
+    /// Checks a procedure call against what is known of the procedure, and
+    /// binds what it yields.
+    fn call(&mut self, c: &Call) {
+        // What the procedure takes and yields: the schema's word first,
+        // then the built-in table. `None` means nothing is known of it.
+        let listed = self.schema.and_then(|s| s.procedures.get(&c.name.name));
+        let builtin = PROCEDURES
+            .iter()
+            .find(|(name, ..)| name.eq_ignore_ascii_case(&c.name.name));
+        let known: Option<Signature> = match (listed, builtin) {
+            (Some(p), _) => Some((
+                p.args.len(),
+                p.args.len(),
+                p.yields
+                    .iter()
+                    .map(|(k, v)| (k.as_str(), v.as_str()))
+                    .collect(),
+            )),
+            (None, Some((_, min, max, fields))) => {
+                Some((*min, *max, fields.iter().map(|f| (*f, *f)).collect()))
+            }
+            (None, None) => None,
+        };
+
+        if known.is_none() {
+            // An unknown name in the database's own namespaces, close to a
+            // real one, is a slip. Anything else (apoc, gds, your own) is
+            // not Trail's to judge unless the schema lists procedures.
+            let own = ["db.", "dbms.", "tx."]
+                .iter()
+                .any(|ns| c.name.name.starts_with(ns));
+            let names = PROCEDURES.iter().map(|(name, ..)| *name).chain(
+                self.schema
+                    .iter()
+                    .flat_map(|s| s.procedures.keys().map(String::as_str)),
+            );
+            let near = crate::diag::closest(&c.name.name, names);
+            let near = near.filter(|n| n.len().abs_diff(c.name.name.len()) <= 2);
+            if let (true, Some(near)) = (own, near) {
+                self.errs.push(
+                    Diagnostic::new(
+                        "E226",
+                        c.name.span,
+                        format!("unknown procedure `{}`", c.name.name),
+                    )
+                    .hint(format!("did you mean `{near}`?")),
+                );
+            }
+        }
+
+        if let Some((min, max, fields)) = &known {
+            if c.args.len() < *min || c.args.len() > *max {
+                let takes = match (min, max) {
+                    (0, 0) => "no arguments".to_string(),
+                    (a, b) if a == b => format!("{a} argument{}", if *a == 1 { "" } else { "s" }),
+                    (a, b) => format!("{a} to {b} arguments"),
+                };
+                self.errs.push(Diagnostic::new(
+                    "E228",
+                    c.name.span,
+                    format!(
+                        "`{}` takes {takes}, but {} {} given",
+                        c.name.name,
+                        c.args.len(),
+                        if c.args.len() == 1 { "is" } else { "are" }
+                    ),
+                ));
+            }
+            for (field, _) in &c.yields {
+                if !fields.iter().any(|(name, _)| *name == field.name) {
+                    let names = fields.iter().map(|(name, _)| *name);
+                    let hint = suggest(&field.name, names.clone()).unwrap_or_else(|| {
+                        if fields.is_empty() {
+                            "it yields nothing".to_string()
+                        } else {
+                            format!("it yields: {}", names.collect::<Vec<_>>().join(", "))
+                        }
+                    });
+                    self.errs.push(
+                        Diagnostic::new(
+                            "E227",
+                            field.span,
+                            format!("`{}` does not yield `{}`", c.name.name, field.name),
+                        )
+                        .hint(hint),
+                    );
+                }
+            }
+        }
+
+        if c.yield_all && !self.sole {
+            let hint = match &known {
+                Some((_, _, fields)) if !fields.is_empty() => format!(
+                    "name the fields: `yield {}`",
+                    fields
+                        .iter()
+                        .map(|(n, _)| *n)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+                _ => "name the fields to yield".to_string(),
+            };
+            self.errs.push(
+                Diagnostic::new(
+                    "E210",
+                    c.span,
+                    "`yield *` only works when the call is the whole query",
+                )
+                .hint(hint),
+            );
+        }
+
+        if c.yield_all
+            && let Some((_, _, fields)) = &known
+        {
+            // Bound so that the one mistake is reported once.
+            for (name, _) in fields {
+                self.scope.entry(name.to_string()).or_insert(Kind::Value);
+            }
+        }
+        for (field, alias) in &c.yields {
+            let ty = known
+                .as_ref()
+                .and_then(|(_, _, fields)| fields.iter().find(|(name, _)| *name == field.name))
+                .map_or("", |(_, ty)| ty);
+            let kind = match ty.to_lowercase().as_str() {
+                "node" => Kind::Node(Vec::new()),
+                "relationship" => Kind::Rel(Vec::new()),
+                _ => Kind::Value,
+            };
+            self.bind(alias.as_ref().unwrap_or(field), kind);
+        }
     }
 
     fn after_return(&mut self, what: &str, span: Span) {
@@ -985,7 +1174,7 @@ impl Checker<'_> {
                     .edges
                     .iter()
                     .any(|e| types.contains(&e.ty) && e.props.contains_key(name)),
-                Kind::Value => false,
+                Kind::Rels(_) | Kind::Value => false,
             })
             .map(|(var, _)| var)
             .collect();
@@ -1033,7 +1222,7 @@ impl Checker<'_> {
     fn hop(&mut self, h: &Hop) {
         let (written_from, from_ok) = self.written_labels(&h.from_labels, h.from_any_label);
         // A chained step that continues from a node without a name.
-        let anonymous = h.chain && h.from.name == "_";
+        let anonymous = h.from.name == "_";
         // `hop d DIRECTED m` where only `m` exists: the hop arrives at a
         // bound node and binds its start. Read the same way round as any
         // other hop; `d` is simply the new name.
@@ -1066,7 +1255,11 @@ impl Checker<'_> {
             );
         }
         let from = if anonymous {
-            Some(self.last_to.clone())
+            Some(if h.chain {
+                self.last_to.clone()
+            } else {
+                Vec::new()
+            })
         } else if new_from {
             Some(written_from.clone())
         } else if unknown {
@@ -1136,7 +1329,11 @@ impl Checker<'_> {
             _ => {}
         }
 
-        let dir = self.direction(h, sound, &from, &to_labels);
+        let named = match &h.roles {
+            Some((a, b)) if types_known => self.roles(h, a, b),
+            _ => None,
+        };
+        let dir = self.direction(h, named.or(h.dir), sound, &from, &to_labels);
         self.dirs.insert(h.span.start, dir);
 
         if new_from {
@@ -1155,7 +1352,7 @@ impl Checker<'_> {
         }
 
         if let Some(to) = &h.to
-            && !matches!(existing, Some(Kind::Rel(_) | Kind::Value))
+            && !matches!(existing, Some(Kind::Rel(_) | Kind::Rels(_) | Kind::Value))
         {
             if to_labels.is_empty() {
                 to_labels = self.infer_target(h, dir, &from);
@@ -1178,12 +1375,14 @@ impl Checker<'_> {
 
         if let Some(rel) = &h.rel_var {
             // A variable-length hop binds a list of relationships.
+            let types: Vec<String> = if h.any_type() {
+                Vec::new()
+            } else {
+                h.types.iter().map(|t| t.name.clone()).collect()
+            };
             let kind = match (h.range, h.shortest, types_known) {
-                (None, Shortest::No, true) => Kind::Rel(if h.any_type() {
-                    Vec::new()
-                } else {
-                    h.types.iter().map(|t| t.name.clone()).collect()
-                }),
+                (None, Shortest::No, true) => Kind::Rel(types),
+                (_, _, true) => Kind::Rels(types),
                 _ => Kind::Value,
             };
             self.bind(rel, kind);
@@ -1193,7 +1392,82 @@ impl Checker<'_> {
         }
     }
 
-    fn direction(&mut self, h: &Hop, sound: bool, from: &[String], to: &[String]) -> Dir {
+    /// The direction that naming the ends gives: `PARENT_OF(parent=a,
+    /// child=b)` runs from the `parent` to the `child`, whichever is
+    /// written first.
+    fn roles(&mut self, h: &Hop, first: &Ident, second: &Ident) -> Option<Dir> {
+        let ty = &h.types[0];
+        let Some(schema) = self.schema else {
+            self.errs.push(
+                Diagnostic::new(
+                    "E225",
+                    first.span,
+                    "naming the ends of a relationship needs a schema that names them",
+                )
+                .hint(format!(
+                    "without a schema write `join a out {0} b` or `join a in {0} b`",
+                    ty.name
+                )),
+            );
+            return None;
+        };
+        let named: Vec<&crate::schema::Roles> = schema
+            .edges
+            .iter()
+            .filter(|e| e.ty == ty.name)
+            .filter_map(|e| e.roles.as_ref())
+            .collect();
+        if named.is_empty() {
+            self.errs.push(
+                Diagnostic::new(
+                    "E225",
+                    first.span,
+                    format!("the schema does not name the ends of `{}`", ty.name),
+                )
+                .hint(format!("write `join a {} b`", ty.name)),
+            );
+            return None;
+        }
+        if named
+            .iter()
+            .any(|r| r.from == first.name && r.to == second.name)
+        {
+            return Some(Dir::Out);
+        }
+        if named
+            .iter()
+            .any(|r| r.to == first.name && r.from == second.name)
+        {
+            return Some(Dir::In);
+        }
+        let roles = named[0];
+        let wrong = if [&roles.from, &roles.to].contains(&&first.name) {
+            second
+        } else {
+            first
+        };
+        self.errs.push(
+            Diagnostic::new(
+                "E225",
+                wrong.span,
+                format!("`{}` has no end called `{}`", ty.name, wrong.name),
+            )
+            .hint(format!(
+                "its ends are `{0}` and `{1}`: `join {2}({0}=a, {1}=b)`",
+                roles.from, roles.to, ty.name
+            )),
+        );
+        None
+    }
+
+    fn direction(
+        &mut self,
+        h: &Hop,
+        given: Option<Dir>,
+        sound: bool,
+        from: &[String],
+        to: &[String],
+    ) -> Dir {
         let rel = h.types.iter().map(|t| t.name.as_str()).collect::<Vec<_>>();
         let rel_text = rel.join("|");
         let span = h.types[0].span.to(h.types[h.types.len() - 1].span);
@@ -1201,15 +1475,70 @@ impl Checker<'_> {
         // Without a schema there is nothing to infer from: the hop means
         // what it says, read left to right.
         let Some(schema) = self.schema else {
-            return h.dir.unwrap_or(Dir::Out);
+            return given.unwrap_or(Dir::Out);
         };
         if !sound {
-            return h.dir.unwrap_or(Dir::Out);
+            return given.unwrap_or(Dir::Out);
         }
 
         let edges = hop_edges(schema, h);
-        let out = edges.iter().any(|e| fits(from, &e.from) && fits(to, &e.to));
-        let inn = edges.iter().any(|e| fits(from, &e.to) && fits(to, &e.from));
+        // Both ways fit and the schema names the ends: reading left to
+        // right would be a guess, and a wrong one returns plausible rows.
+        let both = edges
+            .iter()
+            .find(|e| {
+                e.roles.is_some()
+                    && fits(from, &e.from)
+                    && fits(to, &e.to)
+                    && fits(from, &e.to)
+                    && fits(to, &e.from)
+            })
+            .copied();
+        if let (None, None, Some(edge)) = (given, &h.roles, both) {
+            let roles = edge.roles.as_ref().expect("filtered on roles");
+            let to_name = h.to.as_ref().map_or("_", |t| t.name.as_str());
+            self.errs.push(
+                Diagnostic::new(
+                    "E225",
+                    span,
+                    format!(
+                        "`{rel_text}` joins `{}` to `{}`, so which end is which has to be said",
+                        edge.from, edge.to
+                    ),
+                )
+                .hint(format!(
+                    "name the ends: `join {}`, or the other way round: `join {}` ({} -> {})",
+                    edge.role_form(&h.from.name, to_name).unwrap_or_default(),
+                    edge.role_form(to_name, &h.from.name).unwrap_or_default(),
+                    roles.from,
+                    roles.to
+                )),
+            );
+            return Dir::Out;
+        }
+        // A walk of several relationships passes through other nodes, so
+        // its two ends are judged apart: the first step must be able to
+        // leave the start and the last to arrive at the end.
+        let long = h.shortest != Shortest::No
+            || h.range
+                .is_some_and(|r| !(r.min == Some(1) && r.max == Some(1)));
+        let (out, inn) = if long {
+            (
+                edges.iter().any(|e| fits(from, &e.from)) && edges.iter().any(|e| fits(to, &e.to)),
+                edges.iter().any(|e| fits(from, &e.to)) && edges.iter().any(|e| fits(to, &e.from)),
+            )
+        } else {
+            (
+                edges.iter().any(|e| fits(from, &e.from) && fits(to, &e.to)),
+                edges.iter().any(|e| fits(from, &e.to) && fits(to, &e.from)),
+            )
+        };
+        let touches = |labels: &[String]| {
+            edges
+                .iter()
+                .any(|e| fits(labels, &e.from) || fits(labels, &e.to))
+        };
+        let either = long && touches(from) && touches(to);
         let shapes = edges
             .iter()
             .map(|e| e.shape())
@@ -1228,12 +1557,27 @@ impl Checker<'_> {
             ))
         };
 
-        match (h.dir, out, inn) {
+        match (given, out, inn) {
             // When both ways fit (`FOLLOWS: Person -> Person`) the hop
             // means what it says, read left to right.
             (None, true, _) | (Some(Dir::Out), true, _) => Dir::Out,
             (None, false, true) | (Some(Dir::In), _, true) => Dir::In,
             (Some(Dir::Any), true, _) | (Some(Dir::Any), _, true) => Dir::Any,
+            (Some(Dir::Any), false, false) if either => Dir::Any,
+            // Reachable, but only by turning round on the way.
+            (None, false, false) if either => {
+                self.errs.push(
+                    Diagnostic::new(
+                        "E209",
+                        span,
+                        format!("no walk along `{rel_text}` in one direction joins {ends}"),
+                    )
+                    .hint(format!(
+                        "the schema has {shapes}; to follow it both ways write `any {rel_text}`"
+                    )),
+                );
+                Dir::Out
+            }
             (Some(Dir::Out), false, true) => {
                 self.errs.push(wrong_way("out", "in"));
                 Dir::Out
@@ -1262,9 +1606,15 @@ impl Checker<'_> {
         let Some(schema) = self.schema else {
             return Vec::new();
         };
+        let long = h.shortest != Shortest::No
+            || h.range
+                .is_some_and(|r| !(r.min == Some(1) && r.max == Some(1)));
         let targets: BTreeSet<&str> = hop_edges(schema, h)
             .into_iter()
             .filter_map(|e| match dir {
+                // A longer walk may end on any relationship of the type.
+                Dir::Out if long => Some(e.to.as_str()),
+                Dir::In if long => Some(e.from.as_str()),
                 Dir::Out => fits(from, &e.from).then_some(e.to.as_str()),
                 Dir::In => fits(from, &e.to).then_some(e.from.as_str()),
                 Dir::Any => None,
@@ -1325,9 +1675,16 @@ impl Checker<'_> {
     }
 
     fn link(&mut self, l: &Link) {
-        let from = self.link_end(&l.from, "no relationship can start at it");
+        // A chained step starts where the last one ended.
+        let from = if l.chain && l.from.var.is_none() {
+            Some(self.last_link.clone())
+        } else {
+            self.link_end(&l.from, "no relationship can start at it")
+        };
         let to = self.link_end(&l.to, "no relationship can end at it");
+        self.last_link = to.clone().unwrap_or_default();
         let type_ok = self.type_known(&l.ty);
+        let (from, to) = if l.reversed { (to, from) } else { (from, to) };
 
         if let (Some(schema), Some(from), Some(to), true) = (self.schema, &from, &to, type_ok) {
             let ty = [l.ty.name.as_str()];
@@ -1346,12 +1703,19 @@ impl Checker<'_> {
                         l.ty.span,
                         format!("`{}` would point the wrong way here ({shapes})", l.ty.name),
                     )
-                    .hint(format!(
-                        "`link` creates first -> second; write `link {} {} {}`",
-                        l.to.var.as_ref().map_or("_", |v| &v.name),
-                        l.ty.name,
-                        l.from.var.as_ref().map_or("_", |v| &v.name)
-                    )),
+                    .hint(if l.chain || l.reversed {
+                        format!(
+                            "in a chain, `{0}` points onward and `in {0}` points back; this step needs the other one",
+                            l.ty.name
+                        )
+                    } else {
+                        format!(
+                            "`link` creates first -> second; write `link {} {} {}`",
+                            l.to.var.as_ref().map_or("_", |v| &v.name),
+                            l.ty.name,
+                            l.from.var.as_ref().map_or("_", |v| &v.name)
+                        )
+                    }),
                 );
             } else if !forward {
                 self.errs.push(
@@ -1383,6 +1747,12 @@ impl Checker<'_> {
 
     /// `repeat a to b *1..3 ( join x R y where ... )`.
     fn repeat(&mut self, r: &Repeat) {
+        if self.options.dialect == Dialect::Memgraph {
+            self.errs.push(
+                Diagnostic::new("E229", r.span, "`repeat` is not available on Memgraph")
+                    .hint("Memgraph has no quantified path patterns; a single relationship can repeat as `join a REL*1..3 b`"),
+            );
+        }
         let end = |cx: &mut Self, n: &NodeSpec| {
             let (labels, _) = cx.known_labels(&n.labels);
             let Some(var) = &n.var else {
@@ -1631,6 +2001,22 @@ impl Checker<'_> {
                 if let ExprKind::Var(var) = &base.kind
                     && let Some(kind) = scope.get(var)
                 {
+                    if matches!(kind, Kind::Rels(_)) {
+                        self.errs.push(
+                            Diagnostic::new(
+                                "E215",
+                                expr.span,
+                                format!(
+                                    "`{var}` is a list of relationships, one per step, so it has no `{}` of its own",
+                                    prop.name
+                                ),
+                            )
+                            .hint(format!(
+                                "test every step: `all(r.{0} ... for r in {var})`, or collect them: `[r.{0} for r in {var}]`",
+                                prop.name
+                            )),
+                        );
+                    }
                     self.prop_known(kind, prop);
                 }
             }
@@ -1768,6 +2154,9 @@ impl Checker<'_> {
                     &inner.kind,
                     ExprKind::Var(v) if matches!(scope.get(v), Some(Kind::Rel(_)))
                 );
+                if is_rel {
+                    self.rel_tests.insert(expr.span.start);
+                }
                 for label in labels {
                     if is_rel {
                         self.type_known(label);
@@ -1797,7 +2186,7 @@ impl Checker<'_> {
             } => {
                 self.expr(list, scope, agg);
                 let mut inner = scope.clone();
-                inner.insert(var.name.clone(), Kind::Value);
+                inner.insert(var.name.clone(), item_kind(list, scope));
                 for e in pred.iter().chain(value) {
                     self.expr(e, &inner, agg);
                 }
@@ -1807,7 +2196,7 @@ impl Checker<'_> {
             } => {
                 self.expr(list, scope, agg);
                 let mut inner = scope.clone();
-                inner.insert(var.name.clone(), Kind::Value);
+                inner.insert(var.name.clone(), item_kind(list, scope));
                 self.expr(pred, &inner, agg);
             }
             ExprKind::Subquery { kind, clauses } => {
@@ -1880,7 +2269,7 @@ impl Checker<'_> {
                 self.expr(list, scope, agg);
                 let mut inner = scope.clone();
                 inner.insert(acc.name.clone(), Kind::Value);
-                inner.insert(var.name.clone(), Kind::Value);
+                inner.insert(var.name.clone(), item_kind(list, scope));
                 self.expr(body, &inner, agg);
             }
         }
@@ -1901,7 +2290,7 @@ impl Checker<'_> {
                 .iter()
                 .filter(|e| types.contains(&e.ty))
                 .find_map(|e| e.props.get(prop)),
-            Kind::Value => None,
+            Kind::Rels(_) | Kind::Value => None,
         };
         text.map_or(Ty::Unknown, |t| Ty::parse(t))
     }
@@ -1984,6 +2373,92 @@ impl Checker<'_> {
         }
     }
 }
+
+/// What is known of a procedure: fewest and most arguments, and each
+/// field it yields with its type.
+type Signature<'a> = (usize, usize, Vec<(&'a str, &'a str)>);
+
+/// What one item of a list is, where that is known: the relationships of a
+/// variable-length join are relationships of its types.
+fn item_kind(list: &Expr, scope: &Scope) -> Kind {
+    match &list.kind {
+        ExprKind::Var(name) => match scope.get(name) {
+            Some(Kind::Rels(types)) => Kind::Rel(types.clone()),
+            _ => Kind::Value,
+        },
+        _ => Kind::Value,
+    }
+}
+
+/// Neo4j's own procedures: name, fewest and most arguments, fields yielded.
+const PROCEDURES: &[(&str, usize, usize, &[&str])] = &[
+    ("db.labels", 0, 0, &["label"]),
+    ("db.relationshipTypes", 0, 0, &["relationshipType"]),
+    ("db.propertyKeys", 0, 0, &["propertyKey"]),
+    ("db.schema.visualization", 0, 0, &["nodes", "relationships"]),
+    (
+        "db.schema.nodeTypeProperties",
+        0,
+        0,
+        &[
+            "nodeType",
+            "nodeLabels",
+            "propertyName",
+            "propertyTypes",
+            "mandatory",
+        ],
+    ),
+    (
+        "db.schema.relTypeProperties",
+        0,
+        0,
+        &["relType", "propertyName", "propertyTypes", "mandatory"],
+    ),
+    ("db.index.fulltext.queryNodes", 2, 3, &["node", "score"]),
+    (
+        "db.index.fulltext.queryRelationships",
+        2,
+        3,
+        &["relationship", "score"],
+    ),
+    ("db.index.vector.queryNodes", 3, 3, &["node", "score"]),
+    (
+        "db.index.vector.queryRelationships",
+        3,
+        3,
+        &["relationship", "score"],
+    ),
+    ("db.awaitIndexes", 0, 1, &[]),
+    ("db.awaitIndex", 1, 2, &[]),
+    ("db.info", 0, 0, &["id", "name", "creationDate"]),
+    ("db.ping", 0, 0, &["success"]),
+    ("db.stats.retrieve", 1, 2, &["section", "data"]),
+    ("dbms.components", 0, 0, &["name", "versions", "edition"]),
+    ("dbms.info", 0, 0, &["id", "name", "creationDate"]),
+    (
+        "dbms.listConfig",
+        0,
+        1,
+        &[
+            "name",
+            "description",
+            "value",
+            "dynamic",
+            "defaultValue",
+            "startupValue",
+            "explicitlySet",
+            "validValues",
+        ],
+    ),
+    (
+        "dbms.showCurrentUser",
+        0,
+        0,
+        &["username", "roles", "flags"],
+    ),
+    ("tx.getMetaData", 0, 0, &["metadata"]),
+    ("tx.setMetaData", 1, 1, &[]),
+];
 
 /// The schema edges a hop could follow: those of its types, or all of them
 /// for the any-type hop `_`.

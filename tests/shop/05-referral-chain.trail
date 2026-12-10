@@ -1,4 +1,4 @@
 from a: Customer {name: "Ana"}
-join a REFERRED*1..3 b
+join REFERRED*1..3(referrer=a, referred=b)
 select distinct b.name
 order by b.name

@@ -80,11 +80,17 @@ LIMIT 5`,
 RETURN length(p) AS steps, [n IN nodes(p) | n.name] AS names`,
   },
   {
-    name: "Cypher: one that Trail refuses, with the reason",
+    name: "Cypher: optional patterns that match as one",
     side: "cypher",
     text: `MATCH (p:Person)
 OPTIONAL MATCH (p)-[:ACTED_IN]->(m), (p)-[:DIRECTED]->(d)
 RETURN p.name, m.title, d.title`,
+  },
+  {
+    name: "Cypher: one that Trail refuses, with the reason",
+    side: "cypher",
+    text: `MATCH p = SHORTEST 3 (a:Person {name: $from})-[:FOLLOWS]-+(b:Person {name: $to})
+RETURN length(p) AS steps`,
   },
   {
     name: "Cypher: optional chain and a quantified path",

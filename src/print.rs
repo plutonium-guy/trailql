@@ -48,6 +48,19 @@ fn clauses(list: &[Clause], depth: usize) -> Vec<String> {
                     None => format!("{pad})"),
                 });
             }
+            Clause::Group(g) => {
+                lines.push(format!(
+                    "{pad}{}join (",
+                    if g.optional { "left " } else { "" }
+                ));
+                lines.extend(clauses(&g.body, depth + 1));
+                lines.push(format!("{pad})"));
+            }
+            // A further step of the `link` on the line above.
+            Clause::Link(l) if l.chain && !lines.is_empty() => {
+                let line = lines.last_mut().expect("a chained link follows a link");
+                line.push_str(&link_step(l));
+            }
             // Says nothing the `select` above it does not.
             Clause::GroupBy { .. } => {}
             Clause::Sub(sub) => {
@@ -71,7 +84,10 @@ fn clauses(list: &[Clause], depth: usize) -> Vec<String> {
             Clause::Merge(m) => {
                 let target = match &m.target {
                     MergeTarget::Node(n) => node_spec(n),
-                    MergeTarget::Link(l) => format!("link {}", link(l)),
+                    MergeTarget::Link(l) => {
+                        let steps: String = m.rest.iter().map(link_step).collect();
+                        format!("link {}{steps}", link(l))
+                    }
                 };
                 lines.push(format!("{pad}merge {target}"));
                 if !m.on_create.is_empty() {
@@ -141,6 +157,9 @@ fn clause(c: &Clause) -> String {
                     .collect();
                 text.push_str(&format!(" yield {}", fields.join(", ")));
             }
+            if c.yield_all {
+                text.push_str(" yield *");
+            }
             text
         }
         Clause::Create(n) => format!("create {}", node_spec(n)),
@@ -181,7 +200,11 @@ fn clause(c: &Clause) -> String {
         Clause::Admin(a) => admin(a),
         // Multi-line clauses are laid out by `clauses`; inline (inside an
         // expression) they are flattened onto one line.
-        Clause::Sub(_) | Clause::Foreach(_) | Clause::Merge(_) | Clause::Repeat(_) => {
+        Clause::Sub(_)
+        | Clause::Foreach(_)
+        | Clause::Merge(_)
+        | Clause::Repeat(_)
+        | Clause::Group(_) => {
             let lines = clauses(std::slice::from_ref(c), 0);
             let flat: Vec<&str> = lines.iter().map(|l| l.trim()).collect();
             flat.join(" ")
@@ -235,6 +258,39 @@ fn hop(h: &Hop) -> String {
         Shortest::No => {}
         Shortest::One => out.push_str("shortest "),
         Shortest::All => out.push_str("all shortest "),
+    }
+    if let Some((from_role, to_role)) = &h.roles {
+        let end = |role: &Ident, var: &str, labels: String, props: &[(Ident, Expr)]| {
+            format!("{}={var}{}", name(&role.name), with_props(labels, props))
+        };
+        out.push_str(&format!(
+            "join {}{}({}, {})",
+            name(&h.types[0].name),
+            h.range.map_or(String::new(), range),
+            end(
+                from_role,
+                &if h.from.name == "_" {
+                    "_".to_string()
+                } else {
+                    name(&h.from.name)
+                },
+                labels_of(&h.from_labels, h.from_any_label),
+                &h.from_props
+            ),
+            end(
+                to_role,
+                &h.to.as_ref().map_or("_".to_string(), |t| name(&t.name)),
+                labels_of(&h.to_labels, h.to_any_label),
+                &h.to_props
+            ),
+        ));
+        if let Some(var) = &h.rel_var {
+            out.push_str(&format!(" as {}", name(&var.name)));
+        }
+        if let Some(path) = &h.path {
+            out.push_str(&format!(" path {}", name(&path.name)));
+        }
+        return out;
     }
     out.push_str(&format!(
         "join {}{}",
@@ -342,9 +398,14 @@ fn node_spec(n: &NodeSpec) -> String {
 }
 
 fn link(l: &Link) -> String {
+    format!("{}{}", node_spec(&l.from), link_step(l))
+}
+
+/// ` [in] REL target [{props}] [as r]`: one step of a link, after its start.
+fn link_step(l: &Link) -> String {
     let mut out = format!(
-        "{} {} {}",
-        node_spec(&l.from),
+        " {}{} {}",
+        if l.reversed { "in " } else { "" },
         name(&l.ty.name),
         node_spec(&l.to)
     );
@@ -615,12 +676,15 @@ fn expr(e: &Expr, min: u8) -> String {
             pred,
             value,
         } => {
-            let mut text = format!("[{} in {}", name(&var.name), expr(list, 0));
+            // Python's order: what to keep, from where, under what test.
+            let item = name(&var.name);
+            let mut text = format!(
+                "[{} for {item} in {}",
+                value.as_ref().map_or(item.clone(), |v| expr(v, 0)),
+                expr(list, 0)
+            );
             if let Some(pred) = pred {
-                text.push_str(&format!(" where {}", expr(pred, 0)));
-            }
-            if let Some(value) = value {
-                text.push_str(&format!(" | {}", expr(value, 0)));
+                text.push_str(&format!(" if {}", expr(pred, 0)));
             }
             text.push(']');
             (text, PREC_ATOM)
@@ -632,10 +696,10 @@ fn expr(e: &Expr, min: u8) -> String {
             pred,
         } => (
             format!(
-                "{kind}({} in {} where {})",
+                "{kind}({} for {} in {})",
+                expr(pred, 0),
                 name(&var.name),
-                expr(list, 0),
-                expr(pred, 0)
+                expr(list, 0)
             ),
             PREC_ATOM,
         ),
@@ -648,7 +712,8 @@ fn expr(e: &Expr, min: u8) -> String {
                 SubqueryKind::Count => "count",
                 SubqueryKind::Collect => "collect",
             };
-            let inner: Vec<String> = inner.iter().map(clause).collect();
+            let lines = clauses(inner, 0);
+            let inner: Vec<&str> = lines.iter().map(|l| l.trim()).collect();
             (format!("{kw}({})", inner.join(" ")), PREC_ATOM)
         }
         ExprKind::MapProjection { var, items } => {

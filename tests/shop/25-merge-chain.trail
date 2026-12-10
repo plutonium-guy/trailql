@@ -1,0 +1,4 @@
+from c: Customer {name: "Ana"}
+merge link c PLACED o: Order {id: 901} CONTAINS p: Product {sku: "T-2"}
+  on create set o.status = "new", p.name = "Merged"
+select o.id, o.status, p.name

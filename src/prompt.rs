@@ -12,6 +12,7 @@ a `join` follows a named relationship instead of matching keys. Trail compiles t
 A query is a list of clauses, read top to bottom. Keywords are lowercase.
 
   from p: Person                  bind a node variable to every Person
+                                  (`from a: A, b: B` binds several)
   join p ACTED_IN m: Movie        follow a relationship from p to m
   where m.released > 2000         filter (and, or, not, parentheses)
   select p.name, count(m) as n    the result columns
@@ -57,15 +58,28 @@ Joins
   join p: Person ACTED_IN m       a join may open the query when its start has a label
   join a R1 b R2 c                a chain: one pattern, a to b to c; each step may have
                                   its own direction: `join a R1 b in R2 c`
+  join REL(parent=a, child=b)     the ends by the names the schema gives them (see
+                                  "ends:" in the schema), in either order. Required
+                                  when both ends have the same label: there the
+                                  order of a and b says nothing.
   left join a REL b               keep a when nothing matches; b is then null
   left join a R1 b R2 c           the whole chain matches, or none of it does
   left join g: Genre {name: "x"}  the same, for a node on its own
+  where b is null                 after a left join, `where` filters rows as in SQL:
+                                  this keeps the a that have no b
+  left join (                     several patterns as one: all of them match, or
+    join a R1 b                   none does
+    join c R2 b
+    where c.x > b.x
+  )
   from p: Person {name: "Ann"}    {prop: value} after a name or label filters by equality;
   join p ACTED_IN m {released: 1999}  the same on either end of a join
 
 Paths
   join a REL*1..3 b               1 to 3 steps; also *2, *2.., *..3, * (one or more)
   join a REL*1..3 b path p        name the whole path: length(p), nodes(p), relationships(p)
+  join a REL*1..3 b as rs         rs is the list of relationships walked:
+                                  all(r.weight > 1 for r in rs)
   shortest join a any REL b path p        one shortest path (any length unless *..n given)
   all shortest join a any REL b path p    every shortest path
   repeat a to b *1..3 (           a pattern of several steps, repeated end to end;
@@ -83,10 +97,11 @@ Values
   = <> < <= > >=   + - * / % ^   and or xor not
   in [1, 2]   not in   contains   starts with   ends with   matches (regex)
   like "ab%"   between 1 and 5   in (1, 2)        accepted, as in SQL
+  ==  True False None  xs[1:3]  len(xs)  1 < x < 5  a if c else b   accepted, as in Python
   is null   is not null
   xs[0]  xs[-1]  xs[1..3]  xs[..2]  xs[2..]
-  [x in xs where x > 1 | x * 2]           list comprehension
-  any(x in xs where ...)                  also all, none, single
+  [x * 2 for x in xs if x > 1]            list comprehension, as in Python
+  any(x > 1 for x in xs)                  also all, none, single
   case when a then b else c end           also: case x when 1 then "one" end
   exists(join p ACTED_IN m where m.released > 2000)   true if the pattern matches
   count(join p ACTED_IN _)                            how many times it matches
@@ -141,12 +156,14 @@ const WRITE: &str = r#"
 Writing
   create p: Person {name: "Ann", born: 1990}    new node (`_` for no name)
   link a REL b                    new relationship, always a -> b
-  link a REL b {since: 2020} as r with properties and a name
+  link a REL b {since: 2020} as r  with properties and a name
   link a REL m: Movie {title: "X"}        an end with a label is created too
+  link a R1 b R2 c                a chain, created as one pattern; `in R2` points
+                                  that step back (c -> b)
   merge p: Person {name: "Ann"}   find it or create it
     on create set p.born = 1990
     on match set p.seen = true
-  merge link a REL b              find or create the relationship
+  merge link a REL b              find or create the relationship (chains work too)
   set p.born = 1991, p += {city: "Oslo"}, p: Actor
   remove p.born, p: Actor         take off a property or a label
   delete r                        delete a relationship or an unconnected node
@@ -165,6 +182,7 @@ const CALL: &str = r#"
 Procedures
   call db.labels() yield label    run a procedure; yielded names become variables
   call some.proc($x) yield a as b
+  call db.labels() yield *        every field; only when the call is the whole query
 "#;
 
 const NO_CALL: &str = "`call` is rejected in this deployment.\n";
@@ -220,13 +238,36 @@ pub fn render(schema: Option<&Schema>, options: Options) -> String {
     }
     out.push_str("  Relationships (from -> to)\n");
     for edge in &schema.edges {
+        let ends = edge
+            .roles
+            .as_ref()
+            .map_or(String::new(), |r| format!(", ends: {} -> {}", r.from, r.to));
         out.push_str(&format!(
-            "    {}: {} -> {}{}\n",
+            "    {}: {} -> {}{}{ends}\n",
             edge.ty,
             edge.from,
             edge.to,
             props_text(&edge.props)
         ));
+    }
+    if options.allow_call && !schema.procedures.is_empty() {
+        out.push_str("  Procedures\n");
+        for (name, procedure) in &schema.procedures {
+            let yields: Vec<String> = procedure
+                .yields
+                .iter()
+                .map(|(field, ty)| format!("{field}: {ty}"))
+                .collect();
+            out.push_str(&format!(
+                "    {name}({}) yields {}\n",
+                procedure.args.join(", "),
+                if yields.is_empty() {
+                    "nothing".to_string()
+                } else {
+                    yields.join(", ")
+                }
+            ));
+        }
     }
     out
 }

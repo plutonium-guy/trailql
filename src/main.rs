@@ -3,10 +3,10 @@ use std::io::{self, Read, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde::Serialize;
 use trailql::diag::Located;
-use trailql::{Diagnostic, Options, Schema, compile_with, prompt};
+use trailql::{Diagnostic, Dialect, Options, Schema, compile_with, prompt};
 
 /// Trail: a small graph query language that compiles to Cypher.
 #[derive(Parser)]
@@ -34,6 +34,34 @@ enum Command {
         #[command(flatten)]
         allow: Allow,
     },
+    /// Read the schema from a running Neo4j database and print it as JSON
+    Schema(Live),
+}
+
+/// Where the database is. The password is read from the environment so
+/// that it does not end up in the shell history.
+#[derive(Args)]
+struct Live {
+    /// The database's HTTP address
+    #[arg(long, default_value = "http://localhost:7474")]
+    url: String,
+    #[arg(long, default_value = "neo4j")]
+    database: String,
+    #[arg(long, default_value = "neo4j")]
+    user: String,
+    /// Environment variable holding the password; unset means no login
+    #[arg(long, value_name = "VAR", default_value = "NEO4J_PASSWORD")]
+    password_env: String,
+    /// Look at no more than this many relationships to learn which labels
+    /// each type connects (default: all of them)
+    #[arg(long, value_name = "N")]
+    sample: Option<u64>,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum Target {
+    Neo4j,
+    Memgraph,
 }
 
 /// What a query may do beyond reading. Everything is off unless asked for.
@@ -63,6 +91,7 @@ impl Allow {
             allow_call: self.allow_call || self.allow_all,
             allow_load: self.allow_load || self.allow_all,
             allow_schema: self.allow_schema || self.allow_all,
+            dialect: Dialect::Neo4j,
         }
     }
 }
@@ -94,6 +123,9 @@ struct Input {
     schema: Option<PathBuf>,
     #[command(flatten)]
     allow: Allow,
+    /// The database the Cypher is for
+    #[arg(long, value_enum, default_value = "neo4j")]
+    dialect: Target,
 }
 
 #[derive(Serialize)]
@@ -117,6 +149,7 @@ fn main() -> ExitCode {
         Command::Fmt(source) => convert(source, trailql::format),
         Command::Prompt { schema, allow } => load_schema(schema)
             .and_then(|s| print(&prompt::render(s.as_ref(), allow.options())).map(|()| true)),
+        Command::Schema(live) => schema_from(live),
     };
     match result {
         Ok(true) => ExitCode::SUCCESS,
@@ -183,7 +216,14 @@ fn report(
 fn compile(input: Input, show_cypher: bool) -> Result<bool, String> {
     let schema = load_schema(input.schema)?;
     let (src, origin) = read(&input.source)?;
-    let outcome = compile_with(&src, schema.as_ref(), input.allow.options()).map(|cypher| Report {
+    let options = Options {
+        dialect: match input.dialect {
+            Target::Neo4j => Dialect::Neo4j,
+            Target::Memgraph => Dialect::Memgraph,
+        },
+        ..input.allow.options()
+    };
+    let outcome = compile_with(&src, schema.as_ref(), options).map(|cypher| Report {
         ok: true,
         cypher: show_cypher.then_some(cypher),
         trail: None,
@@ -226,4 +266,155 @@ fn print(text: &str) -> Result<(), String> {
         Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(()),
         Err(e) => Err(format!("cannot write output: {e}")),
     }
+}
+
+#[cfg(not(feature = "live"))]
+fn schema_from(_: Live) -> Result<bool, String> {
+    Err("this build cannot reach a database: it was built without the `live` feature".to_string())
+}
+
+/// Asks the database what it holds and prints a schema file for it.
+#[cfg(feature = "live")]
+fn schema_from(live: Live) -> Result<bool, String> {
+    use trailql::introspect::{self, EndsRow, PropRow};
+
+    let strings = |v: &serde_json::Value| -> Vec<String> {
+        v.as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let props = |rows: Vec<Vec<serde_json::Value>>, one_owner: bool| -> Vec<PropRow> {
+        rows.iter()
+            .filter(|row| row.len() == 3)
+            .map(|row| PropRow {
+                owners: if one_owner {
+                    row[0].as_str().map(String::from).into_iter().collect()
+                } else {
+                    strings(&row[0])
+                },
+                name: row[1].as_str().map(String::from),
+                types: strings(&row[2]),
+            })
+            .collect()
+    };
+
+    let nodes = props(run(&live, introspect::NODE_PROPS)?, false);
+    let rels = props(run(&live, introspect::REL_PROPS)?, true);
+    let ends: Vec<EndsRow> = run(&live, &introspect::ends_query(live.sample))?
+        .iter()
+        .filter(|row| row.len() == 3)
+        .map(|row| EndsRow {
+            from: strings(&row[0]),
+            ty: row[1].as_str().unwrap_or_default().to_string(),
+            to: strings(&row[2]),
+        })
+        .collect();
+
+    let schema = introspect::schema(&nodes, &rels, &ends);
+    for edge in introspect::self_joins(&schema) {
+        eprintln!(
+            "trail: {0} joins {1} to {1}; add \"roles\": {{\"from\": ..., \"to\": ...}} to it so its direction can be checked",
+            edge.ty, edge.from
+        );
+    }
+    let text = serde_json::to_string_pretty(&schema).map_err(|e| e.to_string())?;
+    print(&format!("{text}\n"))?;
+    Ok(true)
+}
+
+/// Runs one query over Neo4j's HTTP API and returns its rows.
+#[cfg(feature = "live")]
+fn run(live: &Live, query: &str) -> Result<Vec<Vec<serde_json::Value>>, String> {
+    let base = live.url.trim_end_matches('/');
+    let login = std::env::var(&live.password_env).ok().map(|password| {
+        format!(
+            "Basic {}",
+            base64(format!("{}:{password}", live.user).as_bytes())
+        )
+    });
+    let post = |path: &str, body: serde_json::Value| -> Result<Option<serde_json::Value>, String> {
+        let url = format!("{base}/db/{}/{path}", live.database);
+        let mut request = ureq::post(&url)
+            .set("Content-Type", "application/json")
+            .set("Accept", "application/json");
+        if let Some(login) = &login {
+            request = request.set("Authorization", login);
+        }
+        match request.send_string(&body.to_string()) {
+            Ok(response) => {
+                let text = response.into_string().map_err(|e| e.to_string())?;
+                serde_json::from_str(&text)
+                    .map(Some)
+                    .map_err(|e| format!("{url} did not answer in JSON: {e}"))
+            }
+            Err(ureq::Error::Status(404, _)) => Ok(None),
+            Err(ureq::Error::Status(401, _)) => Err(format!(
+                "{url} refused the login; set {} to the password of `{}`",
+                live.password_env, live.user
+            )),
+            Err(ureq::Error::Status(code, response)) => Err(format!(
+                "{url} answered {code}: {}",
+                response.into_string().unwrap_or_default()
+            )),
+            Err(e) => Err(format!("cannot reach {url}: {e}")),
+        }
+    };
+    let rows = |v: &serde_json::Value| -> Vec<Vec<serde_json::Value>> {
+        v.as_array()
+            .map(|rows| rows.iter().filter_map(|r| r.as_array().cloned()).collect())
+            .unwrap_or_default()
+    };
+
+    // The transactional endpoint of Neo4j 4 and 5.
+    if let Some(answer) = post(
+        "tx/commit",
+        serde_json::json!({"statements": [{"statement": query}]}),
+    )? {
+        if let Some(error) = answer["errors"].as_array().and_then(|e| e.first()) {
+            return Err(format!(
+                "the database rejected a query: {}",
+                error["message"]
+            ));
+        }
+        let data = answer["results"][0]["data"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        return Ok(data
+            .iter()
+            .flat_map(|d| rows(&serde_json::json!([d["row"]])))
+            .collect());
+    }
+    // The Query API that replaces it.
+    match post("query/v2", serde_json::json!({"statement": query}))? {
+        Some(answer) => Ok(rows(&answer["data"]["values"])),
+        None => Err(format!(
+            "{base} has neither /db/{0}/tx/commit nor /db/{0}/query/v2; is this Neo4j's HTTP port, and does the database `{0}` exist?",
+            live.database
+        )),
+    }
+}
+
+#[cfg(feature = "live")]
+fn base64(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let n = chunk
+            .iter()
+            .enumerate()
+            .fold(0u32, |n, (i, b)| n | (u32::from(*b) << (16 - 8 * i)));
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(TABLE[(n >> (18 - 6 * i)) as usize & 63] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
 }

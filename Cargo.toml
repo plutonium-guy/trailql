@@ -1,12 +1,19 @@
 [package]
 name = "trailql"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2024"
 
 [dependencies]
 clap = { version = "4.6.10", features = ["derive"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
+# Only `trail schema` talks to a database; the library and the browser
+# build do without.
+ureq = { version = "2", optional = true }
+
+[features]
+default = ["live"]
+live = ["dep:ureq"]
 
 [[bin]]
 name = "trail"
